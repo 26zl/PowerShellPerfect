@@ -1207,6 +1207,33 @@ Test-Case 'fwblock and fwallow match the remote port of an outbound rule and the
     finally { $script:PSP.IsAdmin = $saved }
 }
 
+Test-Case 'sigcheck and ads include hidden files, in a folder and named directly' {
+    $onWindows = $PSVersionTable.PSEdition -eq 'Desktop' -or $IsWindows
+    $dir = Join-Path $script:Sandbox.Work 'scan'
+    New-Item -ItemType Directory -Path $dir -Force | Out-Null
+    # A leading dot hides a file on Linux and macOS; Windows needs the attribute.
+    $hidden = Join-Path $dir '.psp-hidden.exe'
+    [System.IO.File]::WriteAllText($hidden, 'x', $utf8)
+    if ($onWindows) {
+        Set-Content -LiteralPath $hidden -Stream 'psp.stream' -Value 'x'
+        [System.IO.File]::SetAttributes($hidden, [System.IO.FileAttributes]::Hidden)
+    }
+    $script:Checked = [System.Collections.Generic.List[string]]::new()
+    function Get-AuthenticodeSignature {
+        [CmdletBinding()]
+        param([string]$LiteralPath)
+        $script:Checked.Add($LiteralPath)
+        [PSCustomObject]@{ Status = 'NotSigned'; StatusMessage = ''; SignerCertificate = $null; TimeStamperCertificate = $null }
+    }
+    sigcheck $dir 6>$null
+    sigcheck $hidden 6>$null
+    Assert-True (@($script:Checked | Where-Object { $_ -eq $hidden }).Count -eq 2) "a hidden file was skipped: $($script:Checked -join ', ')"
+    if ($onWindows) {
+        Assert-True (@(ads $dir | Where-Object { $_.Stream -eq 'psp.stream' }).Count -eq 1) 'ads skipped a hidden file in a folder'
+        Assert-True (@(ads $hidden | Where-Object { $_.Stream -eq 'psp.stream' }).Count -eq 1) 'ads failed on a hidden file named directly'
+    }
+}
+
 Write-Host '-- Startup path, Windows Terminal and command fixes (2026-11) --' -ForegroundColor Magenta
 
 Test-Case 'Find-ProfileExecutable finds a tool on PATH without Get-Command and returns $null for a missing one' {

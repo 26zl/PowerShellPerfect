@@ -7041,11 +7041,12 @@ function sigcheck {
     param([Parameter(Mandatory)][string]$Path)
     $resolved = Resolve-Path -LiteralPath $Path -ErrorAction SilentlyContinue
     if (-not $resolved) { Write-Error "Path not found: $Path"; return }
-    $targets = if ((Get-Item -LiteralPath $resolved.ProviderPath).PSIsContainer) {
-        Get-ChildItem -LiteralPath $resolved -File -Recurse -ErrorAction SilentlyContinue |
+    # -Force includes hidden files, which a signature check must not skip.
+    $targets = if ((Get-Item -LiteralPath $resolved.ProviderPath -Force).PSIsContainer) {
+        Get-ChildItem -LiteralPath $resolved -File -Recurse -Force -ErrorAction SilentlyContinue |
         Where-Object { $_.Extension -match '^\.(exe|dll|sys|ps1|psm1|psd1|msi|cat|ocx|cpl)$' }
     }
-    else { Get-Item -LiteralPath $resolved }
+    else { Get-Item -LiteralPath $resolved -Force }
     foreach ($t in $targets) {
         $sig = Get-AuthenticodeSignature -LiteralPath $t.FullName -ErrorAction SilentlyContinue
         if (-not $sig) { continue }
@@ -7077,13 +7078,14 @@ function ads {
     param([Parameter(Mandatory)][string]$Path)
     $resolved = Resolve-Path -LiteralPath $Path -ErrorAction SilentlyContinue
     if (-not $resolved) { Write-Error "Path not found: $Path"; return }
-    $items = if ((Get-Item -LiteralPath $resolved.ProviderPath).PSIsContainer) {
-        Get-ChildItem -LiteralPath $resolved.ProviderPath -Recurse -File -ErrorAction SilentlyContinue
+    # -Force includes hidden files, which a stream check must not skip.
+    $items = if ((Get-Item -LiteralPath $resolved.ProviderPath -Force).PSIsContainer) {
+        Get-ChildItem -LiteralPath $resolved.ProviderPath -Recurse -File -Force -ErrorAction SilentlyContinue
     }
-    else { Get-Item -LiteralPath $resolved.ProviderPath }
+    else { Get-Item -LiteralPath $resolved.ProviderPath -Force }
     # Emit structured objects that remain readable with default formatting.
     foreach ($item in $items) {
-        $streams = Get-Item -LiteralPath $item.FullName -Stream * -ErrorAction SilentlyContinue |
+        $streams = Get-Item -LiteralPath $item.FullName -Stream * -Force -ErrorAction SilentlyContinue |
         Where-Object { $_.Stream -ne ':$DATA' }
         foreach ($s in $streams) {
             [PSCustomObject]@{
