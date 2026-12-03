@@ -6536,7 +6536,8 @@ function watch {
             Clear-Host
             Write-PspHost ("watch: every {0}s | {1}" -f $Interval, (Get-Date -Format "HH:mm:ss")) -ForegroundColor DarkGray
             Write-PspHost ""
-            try { & $Command }
+            # Each refresh is formatted on its own; through one shared pipeline, table headers would vanish after the first.
+            try { & $Command | Out-Host }
             catch {
                 if ($_.Exception -is [System.Management.Automation.PipelineStoppedException]) { throw }
                 Write-PspHost $_.Exception.Message -ForegroundColor Red

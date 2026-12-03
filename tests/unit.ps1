@@ -1177,6 +1177,15 @@ Test-Case 'epoch converts a date object whatever the culture and reads milliseco
     Assert-True ((epoch) -is [long]) 'epoch without a value did not return the current Unix time'
 }
 
+Test-Case 'watch sends each refresh to the host on its own instead of one shared output pipeline' {
+    function Clear-Host { }
+    $script:Hosted = [System.Collections.Generic.List[object]]::new()
+    function Out-Host { process { $script:Hosted.Add($_) } }
+    # break in the watched block ends the watch loop after the first refresh.
+    $out = @(watch { 'psp-watch-marker'; break } 6>$null)
+    Assert-True ($out.Count -eq 0 -and $script:Hosted -contains 'psp-watch-marker') "a refresh went to the shared output pipeline: $($out -join ', ')"
+}
+
 Write-Host '-- Startup path, Windows Terminal and command fixes (2026-11) --' -ForegroundColor Magenta
 
 Test-Case 'Find-ProfileExecutable finds a tool on PATH without Get-Command and returns $null for a missing one' {
