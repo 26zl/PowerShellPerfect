@@ -6804,19 +6804,23 @@ function journal {
         if ($msg.Length -gt 200) { $msg = $msg.Substring(0, 200) + '...' }
         Write-PspHost ("{0} [{1,-11}] {2}: {3}" -f $Entry.TimeCreated, $Entry.LevelDisplayName, $Entry.ProviderName, $msg) -ForegroundColor $color
     }
-    $events = Get-WinEvent -FilterHashtable $filter -MaxEvents $Count -ErrorAction SilentlyContinue
-    if (-not $events) { Write-PspHost "No events matched." -ForegroundColor Yellow; return }
-    $events | Sort-Object TimeCreated | ForEach-Object { Write-JournalLine $_ }
+    $readErrors = $null
+    $events = Get-WinEvent -FilterHashtable $filter -MaxEvents $Count -ErrorAction SilentlyContinue -ErrorVariable readErrors
+    # An empty log or filter is not a failure; a missing log or denied access is.
+    $failure = @($readErrors) | Where-Object { $_.FullyQualifiedErrorId -notlike 'NoMatchingEventsFound*' } | Select-Object -First 1
+    if ($failure) { Write-Error "Could not read the $LogName log: $($failure.Exception.Message)"; return }
+    if ($events) { $events | Sort-Object TimeCreated | ForEach-Object { Write-JournalLine $_ } }
+    elseif (-not $Follow) { Write-PspHost "No events matched." -ForegroundColor Yellow; return }
     if (-not $Follow) { return }
     Write-PspHost "Following $LogName. Ctrl+C to stop." -ForegroundColor DarkGray
-    $lastTime = ($events | Sort-Object TimeCreated | Select-Object -Last 1).TimeCreated
+    $lastTime = if ($events) { ($events | Sort-Object TimeCreated | Select-Object -Last 1).TimeCreated } else { Get-Date }
     $oldTitle = Push-TabTitle "journal: $LogName"
     try {
         while ($true) {
             Start-Sleep -Seconds 2
-            $follow = $filter.Clone()
-            $follow.StartTime = $lastTime.AddMilliseconds(1)
-            $newEvents = Get-WinEvent -FilterHashtable $follow -ErrorAction SilentlyContinue
+            $followFilter = $filter.Clone()
+            $followFilter.StartTime = $lastTime.AddMilliseconds(1)
+            $newEvents = Get-WinEvent -FilterHashtable $followFilter -ErrorAction SilentlyContinue
             if ($newEvents) {
                 foreach ($entry in ($newEvents | Sort-Object TimeCreated)) {
                     Write-JournalLine $entry

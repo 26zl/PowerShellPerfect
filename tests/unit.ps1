@@ -1098,6 +1098,36 @@ Test-Case 'NO_COLOR drops colors from Write-PspHost and Show-Help' {
     Assert-True ($help -notmatch [char]27 -and $help -match 'version \d+\.\d+\.\d+') 'Show-Help printed escape codes or no version'
 }
 
+Test-Case 'journal -Follow prints new events, follows a log with no events yet, and reports a log it cannot read' {
+    $script:Filters = [System.Collections.Generic.List[object]]::new()
+    function Get-WinEvent {
+        [CmdletBinding()]
+        param([hashtable[]]$FilterHashtable, [int]$MaxEvents)
+        $null = $MaxEvents
+        $script:Filters.Add($FilterHashtable[0])
+        switch ($FilterHashtable[0].LogName) {
+            'Missing' { Write-Error -Message 'There is not an event log named Missing.' -ErrorId 'NoMatchingLogsFound' }
+            'Quiet' { Write-Error -Message 'No events were found.' -ErrorId 'NoMatchingEventsFound' }
+            default {
+                $message = if ($script:Filters.Count -eq 1) { 'psp-first-event' } else { 'psp-followed-event' }
+                [PSCustomObject]@{ TimeCreated = [datetime]::new(2026, 1, 1, 10, 0, $script:Filters.Count); LevelDisplayName = 'Error'; ProviderName = 'Psp'; Message = $message }
+            }
+        }
+    }
+    # Every poll sleeps first; break leaves the follow loop on the second sleep.
+    function Start-Sleep { param($Seconds) $null = $Seconds; $script:Sleeps++; if ($script:Sleeps -ge 2) { break } }
+    $script:Sleeps = 0
+    $out = journal System -Follow 6>&1 | Out-String
+    Assert-True ($out -match 'psp-first-event' -and $out -match 'psp-followed-event') "a followed event was not printed: $out"
+    Assert-True ($script:Filters[1] -is [hashtable] -and $script:Filters[1].StartTime -is [datetime]) 'the follow poll did not use a filter with a start time'
+    $script:Sleeps = 0
+    $out = journal Quiet -Follow 6>&1 | Out-String
+    Assert-True ($script:Sleeps -ge 1 -and $out -notmatch 'No events matched') "journal -Follow stopped on a log without events: $out"
+    $ErrorActionPreference = 'Continue'
+    $out = journal Missing 2>&1 6>$null | Out-String
+    Assert-True ($out -match 'Could not read the Missing log') "a log that cannot be read was reported as having no events: $out"
+}
+
 Write-Host '-- Startup path, Windows Terminal and command fixes (2026-11) --' -ForegroundColor Magenta
 
 Test-Case 'Find-ProfileExecutable finds a tool on PATH without Get-Command and returns $null for a missing one' {
