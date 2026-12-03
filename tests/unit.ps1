@@ -1253,6 +1253,12 @@ Test-Case 'defscan reports a scan that failed instead of a clean history, and sh
     Assert-True ($out -match '2147519003' -and $out -match 'not only from this scan') "the threat ID or the history label is missing: $out"
 }
 
+Test-Case 'portscan reports a name that does not resolve instead of a host without open ports' {
+    $ErrorActionPreference = 'Continue'
+    $out = portscan 'psp-test.invalid' -Ports 1 2>&1 6>&1 | Out-String
+    Assert-True ($out -match 'Could not resolve psp-test\.invalid' -and $out -notmatch 'No open ports found') "an unresolved name read as a scan result: $out"
+}
+
 Write-Host '-- Startup path, Windows Terminal and command fixes (2026-11) --' -ForegroundColor Magenta
 
 Test-Case 'Find-ProfileExecutable finds a tool on PATH without Get-Command and returns $null for a missing one' {

@@ -6443,6 +6443,9 @@ function portscan {
     )
     Write-PspHost 'Scan only systems you own or are explicitly authorized to test.' -ForegroundColor DarkYellow
     if (-not $PSCmdlet.ShouldProcess($Hostname, "TCP connect scan of $($Ports.Count) port(s)")) { return }
+    # Every port of a name that does not resolve would fail and read as closed.
+    try { $null = [System.Net.Dns]::GetHostAddresses($Hostname) }
+    catch { Write-Error "Could not resolve ${Hostname}: $($_.Exception.GetBaseException().Message)"; return }
     Write-PspHost "Scanning $Hostname..." -ForegroundColor Cyan
     $open = 0
     foreach ($port in $Ports) {
