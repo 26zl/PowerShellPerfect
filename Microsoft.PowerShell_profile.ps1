@@ -6945,8 +6945,9 @@ function fwallow {
     )
     if (-not $script:PSP.IsAdmin) { Write-Error 'Firewall changes require an elevated shell.'; return }
     $splat = @{ DisplayName = $Name; Direction = $Direction; Action = 'Allow'; Protocol = $Protocol }
-    if ($Port) { $splat.LocalPort = $Port }
-    $portText = if ($Port) { " port $Port" } else { '' }
+    # An outbound connection's local port is ephemeral, so an outbound rule matches the remote port.
+    if ($Port) { $splat[$(if ($Direction -eq 'Outbound') { 'RemotePort' } else { 'LocalPort' })] = $Port }
+    $portText = if (-not $Port) { '' } elseif ($Direction -eq 'Outbound') { " remote port $Port" } else { " port $Port" }
     if (-not $PSCmdlet.ShouldProcess($Name, "Add firewall allow rule ($Direction $Protocol$portText)")) { return }
     try {
         New-NetFirewallRule @splat -ErrorAction Stop | Out-Null
@@ -6970,8 +6971,9 @@ function fwblock {
     )
     if (-not $script:PSP.IsAdmin) { Write-Error 'Firewall changes require an elevated shell.'; return }
     $splat = @{ DisplayName = $Name; Direction = $Direction; Action = 'Block'; Protocol = $Protocol }
-    if ($Port) { $splat.LocalPort = $Port }
-    $portText = if ($Port) { " port $Port" } else { '' }
+    # An outbound connection's local port is ephemeral, so an outbound rule matches the remote port.
+    if ($Port) { $splat[$(if ($Direction -eq 'Outbound') { 'RemotePort' } else { 'LocalPort' })] = $Port }
+    $portText = if (-not $Port) { '' } elseif ($Direction -eq 'Outbound') { " remote port $Port" } else { " port $Port" }
     if (-not $PSCmdlet.ShouldProcess($Name, "Add firewall block rule ($Direction $Protocol$portText)")) { return }
     try {
         New-NetFirewallRule @splat -ErrorAction Stop | Out-Null

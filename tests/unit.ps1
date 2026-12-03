@@ -1193,6 +1193,20 @@ Test-Case 'cpy copies a single argument that PowerShell treats as false, such as
     Assert-True ($script:Clip -eq '0') "cpy 0 did not copy: '$($script:Clip)'"
 }
 
+Test-Case 'fwblock and fwallow match the remote port of an outbound rule and the local port of an inbound one' {
+    $saved = $script:PSP.IsAdmin
+    $script:PSP.IsAdmin = $true
+    try {
+        $script:Rules = [System.Collections.Generic.List[object]]::new()
+        function New-NetFirewallRule { param($DisplayName, $Direction, $Action, $Protocol, $LocalPort, $RemotePort) $script:Rules.Add([PSCustomObject]@{ Action = $Action; LocalPort = $LocalPort; RemotePort = $RemotePort }) }
+        fwblock -Name 'PSP test' -Port 25 -Direction Outbound -Confirm:$false 6>$null
+        fwallow -Name 'PSP test' -Port 8080 -Confirm:$false 6>$null
+        Assert-True ($script:Rules[0].RemotePort -eq 25 -and $null -eq $script:Rules[0].LocalPort) "the outbound rule does not match the remote port: $($script:Rules[0] | Out-String)"
+        Assert-True ($script:Rules[1].LocalPort -eq 8080 -and $null -eq $script:Rules[1].RemotePort) "the inbound rule does not match the local port: $($script:Rules[1] | Out-String)"
+    }
+    finally { $script:PSP.IsAdmin = $saved }
+}
+
 Write-Host '-- Startup path, Windows Terminal and command fixes (2026-11) --' -ForegroundColor Magenta
 
 Test-Case 'Find-ProfileExecutable finds a tool on PATH without Get-Command and returns $null for a missing one' {
