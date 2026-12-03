@@ -6180,13 +6180,17 @@ function http {
 # Re-indent JSON text while keeping a top-level array an array in both editions.
 function ConvertTo-ProfilePrettyJson {
     param([Parameter(Mandatory)][AllowEmptyString()][string]$Text)
+    # 100 is the deepest ConvertTo-Json allows; deeper levels would otherwise be flattened to strings.
     if ($PSVersionTable.PSVersion.Major -ge 7) {
-        return (ConvertTo-Json -InputObject (ConvertFrom-Json -InputObject $Text -NoEnumerate) -Depth 10)
+        $fromJson = @{ InputObject = $Text; NoEnumerate = $true }
+        # Without -DateKind String (7.5+), timestamps with an offset are re-serialized in local time.
+        if ((Get-Command ConvertFrom-Json).Parameters.ContainsKey('DateKind')) { $fromJson.DateKind = 'String' }
+        return (ConvertTo-Json -InputObject (ConvertFrom-Json @fromJson) -Depth 100)
     }
     # Windows PowerShell serializes a parsed top-level array as value/Count unless it is rewrapped.
     $parsed = ConvertFrom-Json -InputObject $Text
-    if ($parsed -is [array]) { return (ConvertTo-Json -InputObject @($parsed) -Depth 10) }
-    ConvertTo-Json -InputObject $parsed -Depth 10
+    if ($parsed -is [array]) { return (ConvertTo-Json -InputObject @($parsed) -Depth 100) }
+    ConvertTo-Json -InputObject $parsed -Depth 100
 }
 
 # Pretty-print JSON from a file or pipeline input.
@@ -6242,7 +6246,7 @@ function jwtd {
         try {
             $json = [System.Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($b64))
             Write-PspHost "${label}:" -ForegroundColor Cyan
-            $json | ConvertFrom-Json | ConvertTo-Json -Depth 10
+            ConvertTo-ProfilePrettyJson -Text $json
         }
         catch { Write-Error "Failed to decode ${label}: $_" }
     }

@@ -1149,6 +1149,21 @@ Test-Case 'gcof lists real branches only and never passes a branch named like an
     Assert-True ([System.IO.File]::ReadAllText((Join-Path $clone 'tracked.txt')) -eq 'local edit') 'the local change was discarded'
 }
 
+Test-Case 'prettyjson and jwtd keep nesting deeper than ten levels and timestamps as written' {
+    $deep = ('{"a":' * 12) + '"psp-leaf"' + ('}' * 12)
+    $out = $deep | prettyjson 3>$null | Out-String
+    Assert-True ($out -match '"psp-leaf"' -and $out -notmatch '@\{') "deep nesting was flattened: $out"
+    # Windows PowerShell keeps date strings; PowerShell 7 does from 7.5, through ConvertFrom-Json -DateKind.
+    if ($PSVersionTable.PSEdition -eq 'Desktop' -or (Get-Command ConvertFrom-Json).Parameters.ContainsKey('DateKind')) {
+        $stamp = '2024-06-01T08:00:00+05:30'
+        $out = ('{"t":"' + $stamp + '"}') | prettyjson | Out-String
+        Assert-True ($out.Contains($stamp)) "a timestamp was rewritten: $out"
+    }
+    $part = { param($Json) [Convert]::ToBase64String([System.Text.Encoding]::UTF8.GetBytes($Json)).TrimEnd('=').Replace('+', '-').Replace('/', '_') }
+    $out = jwtd ((& $part '{"alg":"none"}') + '.' + (& $part $deep) + '.') 3>$null 6>$null | Out-String
+    Assert-True ($out -match '"psp-leaf"' -and $out -notmatch '@\{') "jwtd flattened a deep payload: $out"
+}
+
 Write-Host '-- Startup path, Windows Terminal and command fixes (2026-11) --' -ForegroundColor Magenta
 
 Test-Case 'Find-ProfileExecutable finds a tool on PATH without Get-Command and returns $null for a missing one' {
