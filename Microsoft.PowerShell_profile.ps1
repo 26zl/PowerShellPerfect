@@ -7115,21 +7115,26 @@ function defscan {
     $titleLabel = if ($Path) { "defscan: $Path" } else { "defscan: $Mode" }
     $oldTitle = Push-TabTitle $titleLabel
     try {
+        $scan = @{ ScanType = $(if ($Mode -eq 'Full') { 'FullScan' } else { 'QuickScan' }) }
         if ($Path) {
             $resolved = Resolve-Path -LiteralPath $Path -ErrorAction SilentlyContinue
             if (-not $resolved) { Write-Error "Path not found: $Path"; return }
             Write-PspHost ("Custom scan: {0}" -f $resolved.ProviderPath) -ForegroundColor Cyan
-            Start-MpScan -ScanType CustomScan -ScanPath $resolved.ProviderPath
+            $scan = @{ ScanType = 'CustomScan'; ScanPath = $resolved.ProviderPath }
         }
-        else {
-            $scanType = if ($Mode -eq 'Full') { 'FullScan' } else { 'QuickScan' }
-            Write-PspHost ("Running {0}..." -f $scanType) -ForegroundColor Cyan
-            Start-MpScan -ScanType $scanType
+        else { Write-PspHost ("Running {0}..." -f $scan.ScanType) -ForegroundColor Cyan }
+        # A scan that did not run must not be followed by the threat history, which would read as a clean result.
+        try { Start-MpScan @scan -ErrorAction Stop }
+        catch {
+            if ($_.Exception -is [System.Management.Automation.PipelineStoppedException]) { throw }
+            Write-Error "Defender scan failed: $($_.Exception.Message)"
+            return
         }
+        # Get-MpThreat lists every threat Defender has on record, not only what this scan found.
         $threats = Get-MpThreat -ErrorAction SilentlyContinue
         if ($threats) {
-            Write-PspHost 'Recent threats:' -ForegroundColor Yellow
-            $threats | Select-Object -First 10 | Format-Table ThreatName, SeverityID, DetectionID -AutoSize
+            Write-PspHost "Threats in Defender's history (not only from this scan):" -ForegroundColor Yellow
+            $threats | Select-Object -First 10 | Format-Table ThreatName, SeverityID, ThreatID -AutoSize
         }
         else { Write-PspHost 'No threats recorded.' -ForegroundColor Green }
     }

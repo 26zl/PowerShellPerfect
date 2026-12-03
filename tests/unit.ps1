@@ -1234,6 +1234,25 @@ Test-Case 'sigcheck and ads include hidden files, in a folder and named directly
     }
 }
 
+Test-Case 'defscan reports a scan that failed instead of a clean history, and shows each threat ID' {
+    $ErrorActionPreference = 'Continue'
+    function Start-MpScan {
+        [CmdletBinding()]
+        param($ScanType, $ScanPath)
+        $null = $ScanType, $ScanPath
+        if ($script:ScanFails) { Write-Error 'psp-scan-unavailable' }
+    }
+    function Get-MpThreat { [CmdletBinding()] param() $script:History }
+    $script:ScanFails = $true
+    $script:History = $null
+    $out = defscan 2>&1 6>&1 | Out-String
+    Assert-True ($out -match 'Defender scan failed: psp-scan-unavailable' -and $out -notmatch 'No threats recorded') "a failed scan read as clean: $out"
+    $script:ScanFails = $false
+    $script:History = [PSCustomObject]@{ ThreatName = 'Psp:Test/Threat'; SeverityID = 5; ThreatID = 2147519003 }
+    $out = defscan -Mode Full 6>&1 | Out-String
+    Assert-True ($out -match '2147519003' -and $out -match 'not only from this scan') "the threat ID or the history label is missing: $out"
+}
+
 Write-Host '-- Startup path, Windows Terminal and command fixes (2026-11) --' -ForegroundColor Magenta
 
 Test-Case 'Find-ProfileExecutable finds a tool on PATH without Get-Command and returns $null for a missing one' {
