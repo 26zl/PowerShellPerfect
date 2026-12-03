@@ -6604,7 +6604,7 @@ function cpy {
     .SYNOPSIS
     Copy text to clipboard.
     #>
-    if (-not $args) { Write-Error "Usage: cpy <text>"; return }; Set-Clipboard ($args -join ' ')
+    if ($args.Count -eq 0) { Write-Error "Usage: cpy <text>"; return }; Set-Clipboard ($args -join ' ')
 }
 # Paste from clipboard
 function pst {

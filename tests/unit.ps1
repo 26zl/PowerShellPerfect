@@ -1186,6 +1186,13 @@ Test-Case 'watch sends each refresh to the host on its own instead of one shared
     Assert-True ($out.Count -eq 0 -and $script:Hosted -contains 'psp-watch-marker') "a refresh went to the shared output pipeline: $($out -join ', ')"
 }
 
+Test-Case 'cpy copies a single argument that PowerShell treats as false, such as 0' {
+    $script:Clip = $null
+    function Set-Clipboard { param([Parameter(Position = 0)]$Value) $script:Clip = $Value }
+    cpy 0
+    Assert-True ($script:Clip -eq '0') "cpy 0 did not copy: '$($script:Clip)'"
+}
+
 Write-Host '-- Startup path, Windows Terminal and command fixes (2026-11) --' -ForegroundColor Magenta
 
 Test-Case 'Find-ProfileExecutable finds a tool on PATH without Get-Command and returns $null for a missing one' {
