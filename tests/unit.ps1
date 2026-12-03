@@ -1164,6 +1164,19 @@ Test-Case 'prettyjson and jwtd keep nesting deeper than ten levels and timestamp
     Assert-True ($out -match '"psp-leaf"' -and $out -notmatch '@\{') "jwtd flattened a deep payload: $out"
 }
 
+Test-Case 'epoch converts a date object whatever the culture and reads millisecond timestamps before 2001' {
+    $date = [DateTime]::new(2026, 3, 5, 10, 0, 0, [DateTimeKind]::Utc)
+    $expected = [DateTimeOffset]::new($date).ToUnixTimeSeconds()
+    $saved = [System.Threading.Thread]::CurrentThread.CurrentCulture
+    # One statement, because Windows PowerShell can restore the culture after each pipeline.
+    $got = & { try { [System.Threading.Thread]::CurrentThread.CurrentCulture = [System.Globalization.CultureInfo]::new('nb-NO'); epoch $date } finally { [System.Threading.Thread]::CurrentThread.CurrentCulture = $saved } }
+    Assert-True ($got -eq $expected) "epoch of a date object under nb-NO: expected $expected, got $got"
+    $ms = epoch 946684800000
+    Assert-True ($ms.ToUniversalTime() -eq [DateTime]::new(2000, 1, 1, 0, 0, 0, [DateTimeKind]::Utc)) "a millisecond timestamp before 2001 was misread: $ms"
+    Assert-True ((epoch 0).ToUniversalTime().Year -eq 1970 -and (epoch '1700000000').ToUniversalTime() -eq [DateTime]::new(2023, 11, 14, 22, 13, 20, [DateTimeKind]::Utc)) 'a seconds value was misread'
+    Assert-True ((epoch) -is [long]) 'epoch without a value did not return the current Unix time'
+}
+
 Write-Host '-- Startup path, Windows Terminal and command fixes (2026-11) --' -ForegroundColor Magenta
 
 Test-Case 'Find-ProfileExecutable finds a tool on PATH without Get-Command and returns $null for a missing one' {

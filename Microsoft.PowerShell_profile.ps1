@@ -6258,22 +6258,21 @@ function epoch {
     .SYNOPSIS
     Unix timestamp converter.
     #>
-    param([string]$Value)
-    $unixEpoch = [DateTime]::new(1970, 1, 1, 0, 0, 0, [DateTimeKind]::Utc)
-    if (-not $Value) {
-        [int64]([DateTime]::UtcNow - $unixEpoch).TotalSeconds
-        return
-    }
+    param([object]$Value)
+    if ($null -eq $Value -or "$Value" -eq '') { return [DateTimeOffset]::UtcNow.ToUnixTimeSeconds() }
+    # A date object converts directly; as text it would be parsed again in the current culture.
+    if ($Value -is [DateTime] -or $Value -is [DateTimeOffset]) { return ([DateTimeOffset]$Value).ToUnixTimeSeconds() }
     $num = [int64]0
-    if ([int64]::TryParse($Value, [ref]$num)) {
-        $secs = if ($num -gt 1000000000000) { [int64]($num / 1000) } else { $num }
-        $unixEpoch.AddSeconds($secs).ToLocalTime()
+    if ([int64]::TryParse([string]$Value, [ref]$num)) {
+        try {
+            # A value past the last second of the year 9999 can only be milliseconds.
+            if ([Math]::Abs($num) -gt 253402300799) { [DateTimeOffset]::FromUnixTimeMilliseconds($num).LocalDateTime }
+            else { [DateTimeOffset]::FromUnixTimeSeconds($num).LocalDateTime }
+        }
+        catch { Write-Error "Out of range for a date: $Value" }
     }
     else {
-        try {
-            $date = [DateTime]::Parse($Value)
-            [int64]($date.ToUniversalTime() - $unixEpoch).TotalSeconds
-        }
+        try { ([DateTimeOffset][DateTime]::Parse([string]$Value)).ToUnixTimeSeconds() }
         catch { Write-Error "Could not parse: $Value" }
     }
 }
