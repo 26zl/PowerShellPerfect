@@ -7007,6 +7007,10 @@ function nscan {
         [int[]]$Ports,
         [switch]$Force
     )
+    # -Ports alone selects the Ports profile; every other profile chooses its own ports and would drop the list.
+    if ($Ports -and -not $PSBoundParameters.ContainsKey('Mode')) { $Mode = 'Ports' }
+    if ($Mode -eq 'Ports' -and -not $Ports) { Write-Error 'nscan -Mode Ports needs -Ports, for example -Ports 22,443.'; return }
+    if ($Ports -and $Mode -ne 'Ports') { Write-Error "nscan -Ports applies to -Mode Ports only; the $Mode profile chooses its own ports."; return }
     if (-not (Get-Command nmap -CommandType Application -ErrorAction Ignore)) {
         Write-Error 'nmap is not installed. Install with: winget install Insecure.Nmap'
         return

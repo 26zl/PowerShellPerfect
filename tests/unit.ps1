@@ -1259,6 +1259,27 @@ Test-Case 'portscan reports a name that does not resolve instead of a host witho
     Assert-True ($out -match 'Could not resolve psp-test\.invalid' -and $out -notmatch 'No open ports found') "an unresolved name read as a scan result: $out"
 }
 
+Test-Case 'nscan scans the ports it is given and refuses a port list it would drop' {
+    $ErrorActionPreference = 'Continue'
+    $bin = Join-Path $script:Sandbox.Work 'fake-nmap'
+    New-Item -ItemType Directory -Path $bin -Force | Out-Null
+    # A stand-in nmap that only prints its arguments.
+    if ($PSVersionTable.PSEdition -eq 'Desktop' -or $IsWindows) {
+        [System.IO.File]::WriteAllText((Join-Path $bin 'nmap.cmd'), "@echo nmap-args: %*`r`n", [System.Text.Encoding]::ASCII)
+    }
+    else {
+        [System.IO.File]::WriteAllText((Join-Path $bin 'nmap'), "#!/bin/sh`necho nmap-args: `"`$@`"`n", [System.Text.Encoding]::ASCII)
+        chmod +x (Join-Path $bin 'nmap')
+    }
+    $env:PATH = $bin + [System.IO.Path]::PathSeparator + $env:PATH
+    $out = nscan 192.0.2.10 -Ports 22, 443 2>&1 6>$null | Out-String
+    Assert-True ($out -match 'nmap-args: -p 22,443 192\.0\.2\.10') "-Ports without -Mode did not scan those ports: $out"
+    $out = nscan 192.0.2.10 -Mode Ports 2>&1 6>$null | Out-String
+    Assert-True ($out -match 'needs -Ports' -and $out -notmatch 'nmap-args') "-Mode Ports without -Ports ran a scan: $out"
+    $out = nscan 192.0.2.10 -Mode Services -Ports 22 2>&1 6>$null | Out-String
+    Assert-True ($out -match 'applies to -Mode Ports only' -and $out -notmatch 'nmap-args') "a port list was dropped: $out"
+}
+
 Write-Host '-- Startup path, Windows Terminal and command fixes (2026-11) --' -ForegroundColor Magenta
 
 Test-Case 'Find-ProfileExecutable finds a tool on PATH without Get-Command and returns $null for a missing one' {
