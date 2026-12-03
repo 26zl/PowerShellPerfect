@@ -7353,11 +7353,15 @@ function gcof {
     #>
     if (-not (Get-Command git -ErrorAction Ignore)) { Write-Error 'git is not installed'; return }
     if (-not (Get-Command fzf -ErrorAction Ignore)) { Write-Error 'fzf is not installed (winget install junegunn.fzf)'; return }
-    $branches = git branch --all --format='%(refname:short)' 2>$null | Where-Object { $_ -and $_ -notmatch '^origin/HEAD' }
+    # Full ref names: a short name lists origin/HEAD as 'origin' and a detached HEAD as a pseudo-branch.
+    $branches = git for-each-ref --format='%(refname)' refs/heads refs/remotes 2>$null |
+        Where-Object { $_ -and $_ -notmatch '/HEAD$' } | ForEach-Object { $_ -replace '^refs/(heads|remotes)/', '' }
     if (-not $branches) { Write-Error 'No branches found'; return }
     $selected = $branches | fzf --height 40% --reverse --prompt 'checkout> '
     if ($selected) {
         $clean = ($selected -replace '^origin/', '').Trim()
+        # git would read such a name as an option: a remote branch named -f would discard local changes.
+        if ($clean.StartsWith('-')) { Write-Error "Refusing to check out '$clean': a branch name starting with '-' is read as a git option."; return }
         git checkout $clean
     }
 }

@@ -1128,6 +1128,27 @@ Test-Case 'journal -Follow prints new events, follows a log with no events yet, 
     Assert-True ($out -match 'Could not read the Missing log') "a log that cannot be read was reported as having no events: $out"
 }
 
+Test-Case 'gcof lists real branches only and never passes a branch named like an option to git' {
+    $ErrorActionPreference = 'Continue'
+    $remote = Join-Path $script:Sandbox.Work 'remote'
+    $clone = Join-Path $script:Sandbox.Work 'clone'
+    git init -q -b main $remote 2>&1 | Out-Null
+    [System.IO.File]::WriteAllText((Join-Path $remote 'tracked.txt'), 'committed', $utf8)
+    git -C $remote add tracked.txt 2>&1 | Out-Null
+    git -C $remote -c user.name=psp -c user.email=psp@example.invalid commit -q -m init 2>&1 | Out-Null
+    git clone -q $remote $clone 2>&1 | Out-Null
+    Set-Location -LiteralPath $clone
+    git update-ref refs/remotes/origin/-f HEAD
+    [System.IO.File]::WriteAllText((Join-Path $clone 'tracked.txt'), 'local edit', $utf8)
+    # The picker gets the branch list on the pipeline and returns the line the case chose.
+    function fzf { $script:Listed = @($input); $script:Listed | Where-Object { $_ -eq $script:Pick } }
+    $script:Pick = 'origin/-f'
+    $out = gcof 2>&1 | Out-String
+    Assert-True ($script:Listed -contains 'main' -and $script:Listed -contains 'origin/main' -and $script:Listed -notcontains 'origin') "unexpected branch list: $($script:Listed -join ', ')"
+    Assert-True ($out -match 'Refusing to check out') "a branch named like an option reached git: $out"
+    Assert-True ([System.IO.File]::ReadAllText((Join-Path $clone 'tracked.txt')) -eq 'local edit') 'the local change was discarded'
+}
+
 Write-Host '-- Startup path, Windows Terminal and command fixes (2026-11) --' -ForegroundColor Magenta
 
 Test-Case 'Find-ProfileExecutable finds a tool on PATH without Get-Command and returns $null for a missing one' {
