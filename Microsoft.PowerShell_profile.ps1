@@ -6180,13 +6180,17 @@ function http {
 # Re-indent JSON text while keeping a top-level array an array in both editions.
 function ConvertTo-ProfilePrettyJson {
     param([Parameter(Mandatory)][AllowEmptyString()][string]$Text)
+    # 100 is the deepest ConvertTo-Json allows; deeper levels would otherwise be flattened to strings.
     if ($PSVersionTable.PSVersion.Major -ge 7) {
-        return (ConvertTo-Json -InputObject (ConvertFrom-Json -InputObject $Text -NoEnumerate) -Depth 10)
+        $fromJson = @{ InputObject = $Text; NoEnumerate = $true }
+        # Without -DateKind String (7.5+), timestamps with an offset are re-serialized in local time.
+        if ((Get-Command ConvertFrom-Json).Parameters.ContainsKey('DateKind')) { $fromJson.DateKind = 'String' }
+        return (ConvertTo-Json -InputObject (ConvertFrom-Json @fromJson) -Depth 100)
     }
     # Windows PowerShell serializes a parsed top-level array as value/Count unless it is rewrapped.
     $parsed = ConvertFrom-Json -InputObject $Text
-    if ($parsed -is [array]) { return (ConvertTo-Json -InputObject @($parsed) -Depth 10) }
-    ConvertTo-Json -InputObject $parsed -Depth 10
+    if ($parsed -is [array]) { return (ConvertTo-Json -InputObject @($parsed) -Depth 100) }
+    ConvertTo-Json -InputObject $parsed -Depth 100
 }
 
 # Pretty-print JSON from a file or pipeline input.
@@ -6242,7 +6246,7 @@ function jwtd {
         try {
             $json = [System.Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($b64))
             Write-PspHost "${label}:" -ForegroundColor Cyan
-            $json | ConvertFrom-Json | ConvertTo-Json -Depth 10
+            ConvertTo-ProfilePrettyJson -Text $json
         }
         catch { Write-Error "Failed to decode ${label}: $_" }
     }
@@ -6254,22 +6258,21 @@ function epoch {
     .SYNOPSIS
     Unix timestamp converter.
     #>
-    param([string]$Value)
-    $unixEpoch = [DateTime]::new(1970, 1, 1, 0, 0, 0, [DateTimeKind]::Utc)
-    if (-not $Value) {
-        [int64]([DateTime]::UtcNow - $unixEpoch).TotalSeconds
-        return
-    }
+    param([object]$Value)
+    if ($null -eq $Value -or "$Value" -eq '') { return [DateTimeOffset]::UtcNow.ToUnixTimeSeconds() }
+    # A date object converts directly; as text it would be parsed again in the current culture.
+    if ($Value -is [DateTime] -or $Value -is [DateTimeOffset]) { return ([DateTimeOffset]$Value).ToUnixTimeSeconds() }
     $num = [int64]0
-    if ([int64]::TryParse($Value, [ref]$num)) {
-        $secs = if ($num -gt 1000000000000) { [int64]($num / 1000) } else { $num }
-        $unixEpoch.AddSeconds($secs).ToLocalTime()
+    if ([int64]::TryParse([string]$Value, [ref]$num)) {
+        try {
+            # A value past the last second of the year 9999 can only be milliseconds.
+            if ([Math]::Abs($num) -gt 253402300799) { [DateTimeOffset]::FromUnixTimeMilliseconds($num).LocalDateTime }
+            else { [DateTimeOffset]::FromUnixTimeSeconds($num).LocalDateTime }
+        }
+        catch { Write-Error "Out of range for a date: $Value" }
     }
     else {
-        try {
-            $date = [DateTime]::Parse($Value)
-            [int64]($date.ToUniversalTime() - $unixEpoch).TotalSeconds
-        }
+        try { ([DateTimeOffset][DateTime]::Parse([string]$Value)).ToUnixTimeSeconds() }
         catch { Write-Error "Could not parse: $Value" }
     }
 }
@@ -6440,6 +6443,9 @@ function portscan {
     )
     Write-PspHost 'Scan only systems you own or are explicitly authorized to test.' -ForegroundColor DarkYellow
     if (-not $PSCmdlet.ShouldProcess($Hostname, "TCP connect scan of $($Ports.Count) port(s)")) { return }
+    # Every port of a name that does not resolve would fail and read as closed.
+    try { $null = [System.Net.Dns]::GetHostAddresses($Hostname) }
+    catch { Write-Error "Could not resolve ${Hostname}: $($_.Exception.GetBaseException().Message)"; return }
     Write-PspHost "Scanning $Hostname..." -ForegroundColor Cyan
     $open = 0
     foreach ($port in $Ports) {
@@ -6533,7 +6539,8 @@ function watch {
             Clear-Host
             Write-PspHost ("watch: every {0}s | {1}" -f $Interval, (Get-Date -Format "HH:mm:ss")) -ForegroundColor DarkGray
             Write-PspHost ""
-            try { & $Command }
+            # Each refresh is formatted on its own; through one shared pipeline, table headers would vanish after the first.
+            try { & $Command | Out-Host }
             catch {
                 if ($_.Exception -is [System.Management.Automation.PipelineStoppedException]) { throw }
                 Write-PspHost $_.Exception.Message -ForegroundColor Red
@@ -6600,7 +6607,7 @@ function cpy {
     .SYNOPSIS
     Copy text to clipboard.
     #>
-    if (-not $args) { Write-Error "Usage: cpy <text>"; return }; Set-Clipboard ($args -join ' ')
+    if ($args.Count -eq 0) { Write-Error "Usage: cpy <text>"; return }; Set-Clipboard ($args -join ' ')
 }
 # Paste from clipboard
 function pst {
@@ -6804,19 +6811,23 @@ function journal {
         if ($msg.Length -gt 200) { $msg = $msg.Substring(0, 200) + '...' }
         Write-PspHost ("{0} [{1,-11}] {2}: {3}" -f $Entry.TimeCreated, $Entry.LevelDisplayName, $Entry.ProviderName, $msg) -ForegroundColor $color
     }
-    $events = Get-WinEvent -FilterHashtable $filter -MaxEvents $Count -ErrorAction SilentlyContinue
-    if (-not $events) { Write-PspHost "No events matched." -ForegroundColor Yellow; return }
-    $events | Sort-Object TimeCreated | ForEach-Object { Write-JournalLine $_ }
+    $readErrors = $null
+    $events = Get-WinEvent -FilterHashtable $filter -MaxEvents $Count -ErrorAction SilentlyContinue -ErrorVariable readErrors
+    # An empty log or filter is not a failure; a missing log or denied access is.
+    $failure = @($readErrors) | Where-Object { $_.FullyQualifiedErrorId -notlike 'NoMatchingEventsFound*' } | Select-Object -First 1
+    if ($failure) { Write-Error "Could not read the $LogName log: $($failure.Exception.Message)"; return }
+    if ($events) { $events | Sort-Object TimeCreated | ForEach-Object { Write-JournalLine $_ } }
+    elseif (-not $Follow) { Write-PspHost "No events matched." -ForegroundColor Yellow; return }
     if (-not $Follow) { return }
     Write-PspHost "Following $LogName. Ctrl+C to stop." -ForegroundColor DarkGray
-    $lastTime = ($events | Sort-Object TimeCreated | Select-Object -Last 1).TimeCreated
+    $lastTime = if ($events) { ($events | Sort-Object TimeCreated | Select-Object -Last 1).TimeCreated } else { Get-Date }
     $oldTitle = Push-TabTitle "journal: $LogName"
     try {
         while ($true) {
             Start-Sleep -Seconds 2
-            $follow = $filter.Clone()
-            $follow.StartTime = $lastTime.AddMilliseconds(1)
-            $newEvents = Get-WinEvent -FilterHashtable $follow -ErrorAction SilentlyContinue
+            $followFilter = $filter.Clone()
+            $followFilter.StartTime = $lastTime.AddMilliseconds(1)
+            $newEvents = Get-WinEvent -FilterHashtable $followFilter -ErrorAction SilentlyContinue
             if ($newEvents) {
                 foreach ($entry in ($newEvents | Sort-Object TimeCreated)) {
                     Write-JournalLine $entry
@@ -6937,8 +6948,9 @@ function fwallow {
     )
     if (-not $script:PSP.IsAdmin) { Write-Error 'Firewall changes require an elevated shell.'; return }
     $splat = @{ DisplayName = $Name; Direction = $Direction; Action = 'Allow'; Protocol = $Protocol }
-    if ($Port) { $splat.LocalPort = $Port }
-    $portText = if ($Port) { " port $Port" } else { '' }
+    # An outbound connection's local port is ephemeral, so an outbound rule matches the remote port.
+    if ($Port) { $splat[$(if ($Direction -eq 'Outbound') { 'RemotePort' } else { 'LocalPort' })] = $Port }
+    $portText = if (-not $Port) { '' } elseif ($Direction -eq 'Outbound') { " remote port $Port" } else { " port $Port" }
     if (-not $PSCmdlet.ShouldProcess($Name, "Add firewall allow rule ($Direction $Protocol$portText)")) { return }
     try {
         New-NetFirewallRule @splat -ErrorAction Stop | Out-Null
@@ -6962,8 +6974,9 @@ function fwblock {
     )
     if (-not $script:PSP.IsAdmin) { Write-Error 'Firewall changes require an elevated shell.'; return }
     $splat = @{ DisplayName = $Name; Direction = $Direction; Action = 'Block'; Protocol = $Protocol }
-    if ($Port) { $splat.LocalPort = $Port }
-    $portText = if ($Port) { " port $Port" } else { '' }
+    # An outbound connection's local port is ephemeral, so an outbound rule matches the remote port.
+    if ($Port) { $splat[$(if ($Direction -eq 'Outbound') { 'RemotePort' } else { 'LocalPort' })] = $Port }
+    $portText = if (-not $Port) { '' } elseif ($Direction -eq 'Outbound') { " remote port $Port" } else { " port $Port" }
     if (-not $PSCmdlet.ShouldProcess($Name, "Add firewall block rule ($Direction $Protocol$portText)")) { return }
     try {
         New-NetFirewallRule @splat -ErrorAction Stop | Out-Null
@@ -6994,6 +7007,10 @@ function nscan {
         [int[]]$Ports,
         [switch]$Force
     )
+    # -Ports alone selects the Ports profile; every other profile chooses its own ports and would drop the list.
+    if ($Ports -and -not $PSBoundParameters.ContainsKey('Mode')) { $Mode = 'Ports' }
+    if ($Mode -eq 'Ports' -and -not $Ports) { Write-Error 'nscan -Mode Ports needs -Ports, for example -Ports 22,443.'; return }
+    if ($Ports -and $Mode -ne 'Ports') { Write-Error "nscan -Ports applies to -Mode Ports only; the $Mode profile chooses its own ports."; return }
     if (-not (Get-Command nmap -CommandType Application -ErrorAction Ignore)) {
         Write-Error 'nmap is not installed. Install with: winget install Insecure.Nmap'
         return
@@ -7031,11 +7048,12 @@ function sigcheck {
     param([Parameter(Mandatory)][string]$Path)
     $resolved = Resolve-Path -LiteralPath $Path -ErrorAction SilentlyContinue
     if (-not $resolved) { Write-Error "Path not found: $Path"; return }
-    $targets = if ((Get-Item -LiteralPath $resolved.ProviderPath).PSIsContainer) {
-        Get-ChildItem -LiteralPath $resolved -File -Recurse -ErrorAction SilentlyContinue |
+    # -Force includes hidden files, which a signature check must not skip.
+    $targets = if ((Get-Item -LiteralPath $resolved.ProviderPath -Force).PSIsContainer) {
+        Get-ChildItem -LiteralPath $resolved -File -Recurse -Force -ErrorAction SilentlyContinue |
         Where-Object { $_.Extension -match '^\.(exe|dll|sys|ps1|psm1|psd1|msi|cat|ocx|cpl)$' }
     }
-    else { Get-Item -LiteralPath $resolved }
+    else { Get-Item -LiteralPath $resolved -Force }
     foreach ($t in $targets) {
         $sig = Get-AuthenticodeSignature -LiteralPath $t.FullName -ErrorAction SilentlyContinue
         if (-not $sig) { continue }
@@ -7067,13 +7085,14 @@ function ads {
     param([Parameter(Mandatory)][string]$Path)
     $resolved = Resolve-Path -LiteralPath $Path -ErrorAction SilentlyContinue
     if (-not $resolved) { Write-Error "Path not found: $Path"; return }
-    $items = if ((Get-Item -LiteralPath $resolved.ProviderPath).PSIsContainer) {
-        Get-ChildItem -LiteralPath $resolved.ProviderPath -Recurse -File -ErrorAction SilentlyContinue
+    # -Force includes hidden files, which a stream check must not skip.
+    $items = if ((Get-Item -LiteralPath $resolved.ProviderPath -Force).PSIsContainer) {
+        Get-ChildItem -LiteralPath $resolved.ProviderPath -Recurse -File -Force -ErrorAction SilentlyContinue
     }
-    else { Get-Item -LiteralPath $resolved.ProviderPath }
+    else { Get-Item -LiteralPath $resolved.ProviderPath -Force }
     # Emit structured objects that remain readable with default formatting.
     foreach ($item in $items) {
-        $streams = Get-Item -LiteralPath $item.FullName -Stream * -ErrorAction SilentlyContinue |
+        $streams = Get-Item -LiteralPath $item.FullName -Stream * -Force -ErrorAction SilentlyContinue |
         Where-Object { $_.Stream -ne ':$DATA' }
         foreach ($s in $streams) {
             [PSCustomObject]@{
@@ -7103,21 +7122,26 @@ function defscan {
     $titleLabel = if ($Path) { "defscan: $Path" } else { "defscan: $Mode" }
     $oldTitle = Push-TabTitle $titleLabel
     try {
+        $scan = @{ ScanType = $(if ($Mode -eq 'Full') { 'FullScan' } else { 'QuickScan' }) }
         if ($Path) {
             $resolved = Resolve-Path -LiteralPath $Path -ErrorAction SilentlyContinue
             if (-not $resolved) { Write-Error "Path not found: $Path"; return }
             Write-PspHost ("Custom scan: {0}" -f $resolved.ProviderPath) -ForegroundColor Cyan
-            Start-MpScan -ScanType CustomScan -ScanPath $resolved.ProviderPath
+            $scan = @{ ScanType = 'CustomScan'; ScanPath = $resolved.ProviderPath }
         }
-        else {
-            $scanType = if ($Mode -eq 'Full') { 'FullScan' } else { 'QuickScan' }
-            Write-PspHost ("Running {0}..." -f $scanType) -ForegroundColor Cyan
-            Start-MpScan -ScanType $scanType
+        else { Write-PspHost ("Running {0}..." -f $scan.ScanType) -ForegroundColor Cyan }
+        # A scan that did not run must not be followed by the threat history, which would read as a clean result.
+        try { Start-MpScan @scan -ErrorAction Stop }
+        catch {
+            if ($_.Exception -is [System.Management.Automation.PipelineStoppedException]) { throw }
+            Write-Error "Defender scan failed: $($_.Exception.Message)"
+            return
         }
+        # Get-MpThreat lists every threat Defender has on record, not only what this scan found.
         $threats = Get-MpThreat -ErrorAction SilentlyContinue
         if ($threats) {
-            Write-PspHost 'Recent threats:' -ForegroundColor Yellow
-            $threats | Select-Object -First 10 | Format-Table ThreatName, SeverityID, DetectionID -AutoSize
+            Write-PspHost "Threats in Defender's history (not only from this scan):" -ForegroundColor Yellow
+            $threats | Select-Object -First 10 | Format-Table ThreatName, SeverityID, ThreatID -AutoSize
         }
         else { Write-PspHost 'No threats recorded.' -ForegroundColor Green }
     }
@@ -7349,11 +7373,15 @@ function gcof {
     #>
     if (-not (Get-Command git -ErrorAction Ignore)) { Write-Error 'git is not installed'; return }
     if (-not (Get-Command fzf -ErrorAction Ignore)) { Write-Error 'fzf is not installed (winget install junegunn.fzf)'; return }
-    $branches = git branch --all --format='%(refname:short)' 2>$null | Where-Object { $_ -and $_ -notmatch '^origin/HEAD' }
+    # Full ref names: a short name lists origin/HEAD as 'origin' and a detached HEAD as a pseudo-branch.
+    $branches = git for-each-ref --format='%(refname)' refs/heads refs/remotes 2>$null |
+        Where-Object { $_ -and $_ -notmatch '/HEAD$' } | ForEach-Object { $_ -replace '^refs/(heads|remotes)/', '' }
     if (-not $branches) { Write-Error 'No branches found'; return }
     $selected = $branches | fzf --height 40% --reverse --prompt 'checkout> '
     if ($selected) {
         $clean = ($selected -replace '^origin/', '').Trim()
+        # git would read such a name as an option: a remote branch named -f would discard local changes.
+        if ($clean.StartsWith('-')) { Write-Error "Refusing to check out '$clean': a branch name starting with '-' is read as a git option."; return }
         git checkout $clean
     }
 }

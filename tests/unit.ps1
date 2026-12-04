@@ -1098,6 +1098,188 @@ Test-Case 'NO_COLOR drops colors from Write-PspHost and Show-Help' {
     Assert-True ($help -notmatch [char]27 -and $help -match 'version \d+\.\d+\.\d+') 'Show-Help printed escape codes or no version'
 }
 
+Test-Case 'journal -Follow prints new events, follows a log with no events yet, and reports a log it cannot read' {
+    $script:Filters = [System.Collections.Generic.List[object]]::new()
+    function Get-WinEvent {
+        [CmdletBinding()]
+        param([hashtable[]]$FilterHashtable, [int]$MaxEvents)
+        $null = $MaxEvents
+        $script:Filters.Add($FilterHashtable[0])
+        switch ($FilterHashtable[0].LogName) {
+            'Missing' { Write-Error -Message 'There is not an event log named Missing.' -ErrorId 'NoMatchingLogsFound' }
+            'Quiet' { Write-Error -Message 'No events were found.' -ErrorId 'NoMatchingEventsFound' }
+            default {
+                $message = if ($script:Filters.Count -eq 1) { 'psp-first-event' } else { 'psp-followed-event' }
+                [PSCustomObject]@{ TimeCreated = [datetime]::new(2026, 1, 1, 10, 0, $script:Filters.Count); LevelDisplayName = 'Error'; ProviderName = 'Psp'; Message = $message }
+            }
+        }
+    }
+    # Every poll sleeps first; break leaves the follow loop on the second sleep.
+    function Start-Sleep { param($Seconds) $null = $Seconds; $script:Sleeps++; if ($script:Sleeps -ge 2) { break } }
+    $script:Sleeps = 0
+    $out = journal System -Follow 6>&1 | Out-String
+    Assert-True ($out -match 'psp-first-event' -and $out -match 'psp-followed-event') "a followed event was not printed: $out"
+    Assert-True ($script:Filters[1] -is [hashtable] -and $script:Filters[1].StartTime -is [datetime]) 'the follow poll did not use a filter with a start time'
+    $script:Sleeps = 0
+    $out = journal Quiet -Follow 6>&1 | Out-String
+    Assert-True ($script:Sleeps -ge 1 -and $out -notmatch 'No events matched') "journal -Follow stopped on a log without events: $out"
+    $ErrorActionPreference = 'Continue'
+    $out = journal Missing 2>&1 6>$null | Out-String
+    Assert-True ($out -match 'Could not read the Missing log') "a log that cannot be read was reported as having no events: $out"
+}
+
+Test-Case 'gcof lists real branches only and never passes a branch named like an option to git' {
+    $ErrorActionPreference = 'Continue'
+    $remote = Join-Path $script:Sandbox.Work 'remote'
+    $clone = Join-Path $script:Sandbox.Work 'clone'
+    git init -q -b main $remote 2>&1 | Out-Null
+    [System.IO.File]::WriteAllText((Join-Path $remote 'tracked.txt'), 'committed', $utf8)
+    git -C $remote add tracked.txt 2>&1 | Out-Null
+    git -C $remote -c user.name=psp -c user.email=psp@example.invalid commit -q -m init 2>&1 | Out-Null
+    git clone -q $remote $clone 2>&1 | Out-Null
+    Set-Location -LiteralPath $clone
+    git update-ref refs/remotes/origin/-f HEAD
+    [System.IO.File]::WriteAllText((Join-Path $clone 'tracked.txt'), 'local edit', $utf8)
+    # The picker gets the branch list on the pipeline and returns the line the case chose.
+    function fzf { $script:Listed = @($input); $script:Listed | Where-Object { $_ -eq $script:Pick } }
+    $script:Pick = 'origin/-f'
+    $out = gcof 2>&1 | Out-String
+    Assert-True ($script:Listed -contains 'main' -and $script:Listed -contains 'origin/main' -and $script:Listed -notcontains 'origin') "unexpected branch list: $($script:Listed -join ', ')"
+    Assert-True ($out -match 'Refusing to check out') "a branch named like an option reached git: $out"
+    Assert-True ([System.IO.File]::ReadAllText((Join-Path $clone 'tracked.txt')) -eq 'local edit') 'the local change was discarded'
+}
+
+Test-Case 'prettyjson and jwtd keep nesting deeper than ten levels and timestamps as written' {
+    $deep = ('{"a":' * 12) + '"psp-leaf"' + ('}' * 12)
+    $out = $deep | prettyjson 3>$null | Out-String
+    Assert-True ($out -match '"psp-leaf"' -and $out -notmatch '@\{') "deep nesting was flattened: $out"
+    # Windows PowerShell keeps date strings; PowerShell 7 does from 7.5, through ConvertFrom-Json -DateKind.
+    if ($PSVersionTable.PSEdition -eq 'Desktop' -or (Get-Command ConvertFrom-Json).Parameters.ContainsKey('DateKind')) {
+        $stamp = '2024-06-01T08:00:00+05:30'
+        $out = ('{"t":"' + $stamp + '"}') | prettyjson | Out-String
+        Assert-True ($out.Contains($stamp)) "a timestamp was rewritten: $out"
+    }
+    $part = { param($Json) [Convert]::ToBase64String([System.Text.Encoding]::UTF8.GetBytes($Json)).TrimEnd('=').Replace('+', '-').Replace('/', '_') }
+    $out = jwtd ((& $part '{"alg":"none"}') + '.' + (& $part $deep) + '.') 3>$null 6>$null | Out-String
+    Assert-True ($out -match '"psp-leaf"' -and $out -notmatch '@\{') "jwtd flattened a deep payload: $out"
+}
+
+Test-Case 'epoch converts a date object whatever the culture and reads millisecond timestamps before 2001' {
+    $date = [DateTime]::new(2026, 3, 5, 10, 0, 0, [DateTimeKind]::Utc)
+    $expected = [DateTimeOffset]::new($date).ToUnixTimeSeconds()
+    $saved = [System.Threading.Thread]::CurrentThread.CurrentCulture
+    # One statement, because Windows PowerShell can restore the culture after each pipeline.
+    $got = & { try { [System.Threading.Thread]::CurrentThread.CurrentCulture = [System.Globalization.CultureInfo]::new('nb-NO'); epoch $date } finally { [System.Threading.Thread]::CurrentThread.CurrentCulture = $saved } }
+    Assert-True ($got -eq $expected) "epoch of a date object under nb-NO: expected $expected, got $got"
+    $ms = epoch 946684800000
+    Assert-True ($ms.ToUniversalTime() -eq [DateTime]::new(2000, 1, 1, 0, 0, 0, [DateTimeKind]::Utc)) "a millisecond timestamp before 2001 was misread: $ms"
+    Assert-True ((epoch 0).ToUniversalTime().Year -eq 1970 -and (epoch '1700000000').ToUniversalTime() -eq [DateTime]::new(2023, 11, 14, 22, 13, 20, [DateTimeKind]::Utc)) 'a seconds value was misread'
+    Assert-True ((epoch) -is [long]) 'epoch without a value did not return the current Unix time'
+}
+
+Test-Case 'watch sends each refresh to the host on its own instead of one shared output pipeline' {
+    function Clear-Host { }
+    $script:Hosted = [System.Collections.Generic.List[object]]::new()
+    function Out-Host { process { $script:Hosted.Add($_) } }
+    # break in the watched block ends the watch loop after the first refresh.
+    $out = @(watch { 'psp-watch-marker'; break } 6>$null)
+    Assert-True ($out.Count -eq 0 -and $script:Hosted -contains 'psp-watch-marker') "a refresh went to the shared output pipeline: $($out -join ', ')"
+}
+
+Test-Case 'cpy copies a single argument that PowerShell treats as false, such as 0' {
+    $script:Clip = $null
+    function Set-Clipboard { param([Parameter(Position = 0)]$Value) $script:Clip = $Value }
+    cpy 0
+    Assert-True ($script:Clip -eq '0') "cpy 0 did not copy: '$($script:Clip)'"
+}
+
+Test-Case 'fwblock and fwallow match the remote port of an outbound rule and the local port of an inbound one' {
+    $saved = $script:PSP.IsAdmin
+    $script:PSP.IsAdmin = $true
+    try {
+        $script:Rules = [System.Collections.Generic.List[object]]::new()
+        function New-NetFirewallRule { param($DisplayName, $Direction, $Action, $Protocol, $LocalPort, $RemotePort) $script:Rules.Add([PSCustomObject]@{ Action = $Action; LocalPort = $LocalPort; RemotePort = $RemotePort }) }
+        fwblock -Name 'PSP test' -Port 25 -Direction Outbound -Confirm:$false 6>$null
+        fwallow -Name 'PSP test' -Port 8080 -Confirm:$false 6>$null
+        Assert-True ($script:Rules[0].RemotePort -eq 25 -and $null -eq $script:Rules[0].LocalPort) "the outbound rule does not match the remote port: $($script:Rules[0] | Out-String)"
+        Assert-True ($script:Rules[1].LocalPort -eq 8080 -and $null -eq $script:Rules[1].RemotePort) "the inbound rule does not match the local port: $($script:Rules[1] | Out-String)"
+    }
+    finally { $script:PSP.IsAdmin = $saved }
+}
+
+Test-Case 'sigcheck and ads include hidden files, in a folder and named directly' {
+    $onWindows = $PSVersionTable.PSEdition -eq 'Desktop' -or $IsWindows
+    $dir = Join-Path $script:Sandbox.Work 'scan'
+    New-Item -ItemType Directory -Path $dir -Force | Out-Null
+    # A leading dot hides a file on Linux and macOS; Windows needs the attribute.
+    $hidden = Join-Path $dir '.psp-hidden.exe'
+    [System.IO.File]::WriteAllText($hidden, 'x', $utf8)
+    if ($onWindows) {
+        Set-Content -LiteralPath $hidden -Stream 'psp.stream' -Value 'x'
+        [System.IO.File]::SetAttributes($hidden, [System.IO.FileAttributes]::Hidden)
+    }
+    $script:Checked = [System.Collections.Generic.List[string]]::new()
+    function Get-AuthenticodeSignature {
+        [CmdletBinding()]
+        param([string]$LiteralPath)
+        $script:Checked.Add($LiteralPath)
+        [PSCustomObject]@{ Status = 'NotSigned'; StatusMessage = ''; SignerCertificate = $null; TimeStamperCertificate = $null }
+    }
+    sigcheck $dir 6>$null
+    sigcheck $hidden 6>$null
+    Assert-True (@($script:Checked | Where-Object { $_ -eq $hidden }).Count -eq 2) "a hidden file was skipped: $($script:Checked -join ', ')"
+    if ($onWindows) {
+        Assert-True (@(ads $dir | Where-Object { $_.Stream -eq 'psp.stream' }).Count -eq 1) 'ads skipped a hidden file in a folder'
+        Assert-True (@(ads $hidden | Where-Object { $_.Stream -eq 'psp.stream' }).Count -eq 1) 'ads failed on a hidden file named directly'
+    }
+}
+
+Test-Case 'defscan reports a scan that failed instead of a clean history, and shows each threat ID' {
+    $ErrorActionPreference = 'Continue'
+    function Start-MpScan {
+        [CmdletBinding()]
+        param($ScanType, $ScanPath)
+        $null = $ScanType, $ScanPath
+        if ($script:ScanFails) { Write-Error 'psp-scan-unavailable' }
+    }
+    function Get-MpThreat { [CmdletBinding()] param() $script:History }
+    $script:ScanFails = $true
+    $script:History = $null
+    $out = defscan 2>&1 6>&1 | Out-String
+    Assert-True ($out -match 'Defender scan failed: psp-scan-unavailable' -and $out -notmatch 'No threats recorded') "a failed scan read as clean: $out"
+    $script:ScanFails = $false
+    $script:History = [PSCustomObject]@{ ThreatName = 'Psp:Test/Threat'; SeverityID = 5; ThreatID = 2147519003 }
+    $out = defscan -Mode Full 6>&1 | Out-String
+    Assert-True ($out -match '2147519003' -and $out -match 'not only from this scan') "the threat ID or the history label is missing: $out"
+}
+
+Test-Case 'portscan reports a name that does not resolve instead of a host without open ports' {
+    $ErrorActionPreference = 'Continue'
+    $out = portscan 'psp-test.invalid' -Ports 1 2>&1 6>&1 | Out-String
+    Assert-True ($out -match 'Could not resolve psp-test\.invalid' -and $out -notmatch 'No open ports found') "an unresolved name read as a scan result: $out"
+}
+
+Test-Case 'nscan scans the ports it is given and refuses a port list it would drop' {
+    $ErrorActionPreference = 'Continue'
+    $bin = Join-Path $script:Sandbox.Work 'fake-nmap'
+    New-Item -ItemType Directory -Path $bin -Force | Out-Null
+    # A stand-in nmap that only prints its arguments.
+    if ($PSVersionTable.PSEdition -eq 'Desktop' -or $IsWindows) {
+        [System.IO.File]::WriteAllText((Join-Path $bin 'nmap.cmd'), "@echo nmap-args: %*`r`n", [System.Text.Encoding]::ASCII)
+    }
+    else {
+        [System.IO.File]::WriteAllText((Join-Path $bin 'nmap'), "#!/bin/sh`necho nmap-args: `"`$@`"`n", [System.Text.Encoding]::ASCII)
+        chmod +x (Join-Path $bin 'nmap')
+    }
+    $env:PATH = $bin + [System.IO.Path]::PathSeparator + $env:PATH
+    $out = nscan 192.0.2.10 -Ports 22, 443 2>&1 6>$null | Out-String
+    Assert-True ($out -match 'nmap-args: -p 22,443 192\.0\.2\.10') "-Ports without -Mode did not scan those ports: $out"
+    $out = nscan 192.0.2.10 -Mode Ports 2>&1 6>$null | Out-String
+    Assert-True ($out -match 'needs -Ports' -and $out -notmatch 'nmap-args') "-Mode Ports without -Ports ran a scan: $out"
+    $out = nscan 192.0.2.10 -Mode Services -Ports 22 2>&1 6>$null | Out-String
+    Assert-True ($out -match 'applies to -Mode Ports only' -and $out -notmatch 'nmap-args') "a port list was dropped: $out"
+}
+
 Write-Host '-- Startup path, Windows Terminal and command fixes (2026-11) --' -ForegroundColor Magenta
 
 Test-Case 'Find-ProfileExecutable finds a tool on PATH without Get-Command and returns $null for a missing one' {
