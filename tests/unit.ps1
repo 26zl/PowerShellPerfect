@@ -110,7 +110,7 @@ Exit-PspSandbox -Sandbox $loadSandbox
 foreach ($definition in (Get-PspFunctionSource -Path $setupPath -Name @(
             'Save-WizardChoices', 'Resolve-WizardState', 'Set-PreferredEditorInProfiles', 'Install-OhMyPoshTheme', 'Get-OmpThemeUrl', 'Remove-SafeTempDirectory',
             'Start-InstallWizard', 'Select-WizardItem', 'Read-WizardYesNo', 'Select-PreferredEditor', 'Get-OmpThemeList', 'Test-TelemetryOptOutSet',
-            'Install-NerdFonts'))) {
+            'Install-NerdFonts', 'ConvertTo-WizardNumber', 'Install-WingetPackage', 'Invoke-SetupNative'))) {
     . ([scriptblock]::Create($definition))
 }
 $script:IsElevated = $false
@@ -1909,6 +1909,243 @@ Test-Case 'setup.ps1 checks local release files against the SHA256SUMS.txt next 
     $out = & (Join-Path $dir 'setup.ps1') -LocalRepo $dir -CiMode -SkipWizard *>&1 | Out-String -Width 4096
     Assert-True ($LASTEXITCODE -ne 0 -and $out -match 'does not match the SHA256SUMS.txt') "a file that differs from SHA256SUMS.txt was accepted: $out"
     Assert-True (-not (Test-Path -LiteralPath $PROFILE)) 'the profile was installed from files that failed the check'
+}
+
+Write-Host '-- Non-ASCII tool output, per-user tool installs and first-install fixes (2026-12) --' -ForegroundColor Magenta
+
+Test-Case 'Invoke-PspUtf8Native keeps non-ASCII text in captured output and in pipeline input, and restores the console encoding' {
+    $word = 'bl' + [char]0xE5 + 'b' + [char]0xE6 + 'r'
+    $line = [string][char]0x2514 + [char]0x2500 + ' ' + $word
+    $file = Join-Path $script:Sandbox.Work 'utf8.txt'
+    [System.IO.File]::WriteAllText($file, "$word`r`n$line`r`n", $utf8)
+    $before = [Console]::OutputEncoding.CodePage
+    $out = @(Invoke-PspUtf8Native cmd /d /c type $file)
+    Assert-True ($out.Count -eq 2 -and $out[0] -ceq $word -and $out[1] -ceq $line) "captured output lost characters: $($out -join ' | ')"
+    Assert-True ([Console]::OutputEncoding.CodePage -eq $before) 'the console encoding was not restored'
+    $first = Invoke-PspUtf8Native cmd /d /c type $file | Select-Object -First 1
+    Assert-True ($first -ceq $word -and [Console]::OutputEncoding.CodePage -eq $before) 'the console encoding was not restored after a pipeline that stopped early'
+    # Windows PowerShell sends '?' for each character outside ASCII unless $OutputEncoding says otherwise.
+    $echoed = @($word, $line | Invoke-PspUtf8Native findstr /r '^')
+    Assert-True ($echoed.Count -eq 2 -and $echoed[0] -ceq $word -and $echoed[1] -ceq $line) "pipeline input lost characters: $($echoed -join ' | ')"
+    $echo = (Invoke-PspUtf8Native cmd /d /c echo -e --icons=auto 'a b' '--' -dir | Out-String).Trim()
+    Assert-True ($echo -ceq '-e --icons=auto "a b" -- -dir') "arguments changed on the way to the tool: $echo"
+    Invoke-PspUtf8Native cmd /d /c exit 3
+    Assert-True ($LASTEXITCODE -eq 3) 'the exit code of the tool was lost'
+}
+
+Test-Case 'grep keeps non-ASCII text through ripgrep, from files and from the pipeline, and passes -- before the folder' {
+    $word = 'r' + [char]0xF8 + 'dgr' + [char]0xF8 + 't'
+    $bin = $script:Sandbox.Bin
+    # rg.cmd stands in for ripgrep: it logs its arguments, saves what it reads from the pipeline and prints one UTF-8 line.
+    [System.IO.File]::WriteAllText((Join-Path $bin 'rg-out.txt'), "match: $word`r`n", $utf8)
+    $stub = "@echo off`r`necho %*>>`"%~dp0rg-args.log`"`r`nif `"%PSP_TEST_RG_STDIN%`"==`"1`" findstr /r `"^`" >`"%~dp0rg-stdin.txt`"`r`ntype `"%~dp0rg-out.txt`"`r`n"
+    [System.IO.File]::WriteAllText((Join-Path $bin 'rg.cmd'), $stub, [System.Text.Encoding]::ASCII)
+    try {
+        $out = @(grep 'pattern' 'some-folder')
+        Assert-True ($out.Count -eq 1 -and $out[0] -ceq "match: $word") "grep lost characters: $($out -join ' | ')"
+        $env:PSP_TEST_RG_STDIN = '1'
+        $out = @($word | grep 'pattern')
+        Assert-True ($out.Count -eq 1 -and $out[0] -ceq "match: $word") "grep lost characters with pipeline input: $($out -join ' | ')"
+        $sent = [System.IO.File]::ReadAllText((Join-Path $bin 'rg-stdin.txt'), $utf8).Trim()
+        Assert-True ($sent -ceq $word) "ripgrep read '$sent' from the pipeline"
+        $calls = @(Get-Content -LiteralPath (Join-Path $bin 'rg-args.log') | ForEach-Object { $_.Trim() })
+        Assert-True ($calls.Count -eq 2 -and $calls[0] -ceq '-e pattern -- some-folder' -and $calls[1] -ceq '-e pattern') "unexpected ripgrep arguments: $($calls -join ' | ')"
+    }
+    finally { Remove-Item -Path Env:\PSP_TEST_RG_STDIN -ErrorAction SilentlyContinue }
+}
+
+Test-Case 'gcof lists and checks out a branch whose name has non-ASCII characters' {
+    $ErrorActionPreference = 'Continue'
+    $repo = Join-Path $script:Sandbox.Work 'repo'
+    $branch = 'feature/bl' + [char]0xE5 + 'b' + [char]0xE6 + 'r'
+    git init -q -b main $repo 2>&1 | Out-Null
+    [System.IO.File]::WriteAllText((Join-Path $repo 'tracked.txt'), 'committed', $utf8)
+    git -C $repo add tracked.txt 2>&1 | Out-Null
+    git -C $repo -c user.name=psp -c user.email=psp@example.invalid commit -q -m init 2>&1 | Out-Null
+    git -C $repo branch $branch 2>&1 | Out-Null
+    Set-Location -LiteralPath $repo
+    function fzf { $script:Listed = @($input); $script:Listed | Where-Object { $_ -eq $script:Pick } }
+    $script:Pick = $branch
+    gcof 2>&1 | Out-Null
+    Assert-True ($script:Listed -ccontains $branch) "the branch name lost characters: $($script:Listed -join ', ')"
+    $head = [System.IO.File]::ReadAllText((Join-Path $repo '.git\HEAD'), $utf8).Trim()
+    Assert-True ($head -ceq "ref: refs/heads/$branch") "the branch was not checked out: $head"
+}
+
+Test-Case 'ConvertTo-WslPath, ConvertTo-WindowsPath and wsl keep non-ASCII text that a command in a distro prints' {
+    # The WSL commands exist only on a machine with wsl.exe, so the case loads them from the source.
+    $tokens = $null; $parseErrors = $null
+    $ast = [System.Management.Automation.Language.Parser]::ParseFile($profilePath, [ref]$tokens, [ref]$parseErrors)
+    foreach ($name in 'wsl', 'ConvertTo-WslPath', 'ConvertTo-WindowsPath') {
+        $definition = $ast.Find({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq $name }, $true)
+        . ([scriptblock]::Create($definition.Extent.Text))
+    }
+    $word = 'bl' + [char]0xE5 + 'b' + [char]0xE6 + 'r'
+    $printed = Join-Path $script:Sandbox.Work 'distro-output.txt'
+    # wsl.exe is replaced by a function that records its arguments and prints UTF-8 the way a command in a distro does.
+    function wsl.exe { $script:WslArgs = @($args | ForEach-Object { [string]$_ }); cmd /d /c type $printed }
+    [System.IO.File]::WriteAllText($printed, "/mnt/c/$word`n", $utf8)
+    $got = ConvertTo-WslPath "C:\$word"
+    Assert-True ($got -ceq "/mnt/c/$word") "ConvertTo-WslPath returned '$got'"
+    Assert-True (($script:WslArgs -join ' ') -ceq "-e wslpath -a -- C:/$word") "unexpected wsl.exe arguments: $($script:WslArgs -join ' ')"
+    [System.IO.File]::WriteAllText($printed, "C:\$word`n", $utf8)
+    $got = ConvertTo-WindowsPath "/mnt/c/$word" -Distro Debian
+    Assert-True ($got -ceq "C:\$word") "ConvertTo-WindowsPath returned '$got'"
+    Assert-True (($script:WslArgs -join ' ') -ceq "-d Debian -e wslpath -w -- /mnt/c/$word") "unexpected wsl.exe arguments: $($script:WslArgs -join ' ')"
+    $out = @(wsl -d Debian -e cat notes.txt)
+    Assert-True ($out.Count -eq 1 -and $out[0] -ceq "C:\$word") "wsl lost characters: $($out -join ' | ')"
+    Assert-True (($script:WslArgs -join ' ') -ceq '-d Debian -e cat notes.txt') "unexpected wsl.exe arguments: $($script:WslArgs -join ' ')"
+}
+
+Test-Case 'eza, bat, ripgrep and fzf are run only through Invoke-PspUtf8Native' {
+    $tokens = $null; $parseErrors = $null
+    $ast = [System.Management.Automation.Language.Parser]::ParseFile($profilePath, [ref]$tokens, [ref]$parseErrors)
+    $direct = @($ast.FindAll({ param($n) $n -is [System.Management.Automation.Language.CommandAst] -and $n.GetCommandName() -in 'eza', 'bat', 'rg', 'fzf' }, $true))
+    Assert-True ($direct.Count -eq 0) ('a direct call loses non-ASCII text when its output is captured or piped: ' + (($direct | ForEach-Object { 'line {0}: {1}' -f $_.Extent.StartLineNumber, $_.Extent.Text }) -join '; '))
+}
+
+Test-Case 'CLAUDECODE=1 counts as an agent session in the profile, setup.ps1 and setprofile.ps1' {
+    $names = 'AI_AGENT', 'AGENT_ID', 'CLAUDECODE', 'CODEX', 'CODEX_AGENT'
+    $saved = @{}
+    foreach ($n in $names) { $saved[$n] = [Environment]::GetEnvironmentVariable($n, 'Process') }
+    try {
+        foreach ($file in $profilePath, $setupPath, (Join-Path $repoRoot 'setprofile.ps1')) {
+            $tokens = $null; $parseErrors = $null
+            $ast = [System.Management.Automation.Language.Parser]::ParseFile($file, [ref]$tokens, [ref]$parseErrors)
+            $detect = $ast.EndBlock.Statements | Where-Object { $_ -is [System.Management.Automation.Language.IfStatementAst] -and $_.Extent.Text -match '\$env:AI_AGENT = ' } | Select-Object -First 1
+            Assert-True ($null -ne $detect) "the agent detection was not found in $file"
+            foreach ($n in $names) { [Environment]::SetEnvironmentVariable($n, $null, 'Process') }
+            . ([scriptblock]::Create($detect.Extent.Text))
+            Assert-True (-not $env:AI_AGENT) "AI_AGENT was set without an agent variable in $file"
+            $env:CLAUDECODE = '1'
+            . ([scriptblock]::Create($detect.Extent.Text))
+            Assert-True ($env:AI_AGENT -eq '1') "CLAUDECODE=1 was not recognized in $file"
+        }
+    }
+    finally { foreach ($n in $names) { [Environment]::SetEnvironmentVariable($n, $saved[$n], 'Process') } }
+}
+
+Test-Case 'setup.ps1 asks winget for the per-user installer of a tool that is not installed, never when elevated or already installed' {
+    # winget.cmd logs each call and ends an install with the exit code set for its scope.
+    $stub = "@echo off`r`necho %*>>`"%~dp0winget-calls.log`"`r`necho %* | findstr /c:`"--scope user`" >nul`r`nif not errorlevel 1 exit /b %PSP_TEST_USER_EXIT%`r`nexit /b %PSP_TEST_PLAIN_EXIT%`r`n"
+    [System.IO.File]::WriteAllText((Join-Path $script:Sandbox.Bin 'winget.cmd'), $stub, [System.Text.Encoding]::ASCII)
+    function Test-WingetPackageInstalled { param($Id) $null = $Id; $script:PackageInstalled }
+    $run = {
+        param([bool]$Installed, [int]$UserExit, [int]$PlainExit, [bool]$Elevated, [bool]$PerUser)
+        Remove-Item -LiteralPath (Join-Path $script:Sandbox.Bin 'winget-calls.log') -ErrorAction SilentlyContinue
+        $env:PSP_TEST_USER_EXIT = $UserExit; $env:PSP_TEST_PLAIN_EXIT = $PlainExit
+        $script:PackageInstalled = $Installed
+        $script:IsElevated = $Elevated
+        $ok = Install-WingetPackage -Name 'fzf' -Id 'junegunn.fzf' -PerUser:$PerUser -Confirm:$false 6>$null
+        [PSCustomObject]@{ Ok = $ok; Calls = @(Get-PspSandboxWingetCalls -Sandbox $script:Sandbox) }
+    }
+    try {
+        $r = & $run $false 0 1 $false $true
+        Assert-True ($r.Ok -and $r.Calls.Count -eq 1 -and $r.Calls[0] -match '^install -e --id junegunn\.fzf .+--scope user\s*$') "a missing tool was not installed per user: $($r.Calls -join ' | ')"
+        $r = & $run $true 1 -1978335189 $false $true
+        Assert-True ($r.Ok -and $r.Calls.Count -eq 1 -and $r.Calls[0] -notmatch '--scope') "an installed package was asked for a second, per-user copy: $($r.Calls -join ' | ')"
+        $r = & $run $false -1978335216 0 $false $true
+        Assert-True ($r.Ok -and $r.Calls.Count -eq 2 -and $r.Calls[0] -match '--scope user' -and $r.Calls[1] -notmatch '--scope') "a package without a per-user installer was not installed the default way: $($r.Calls -join ' | ')"
+        $r = & $run $false 0 0 $true $true
+        Assert-True ($r.Ok -and $r.Calls.Count -eq 1 -and $r.Calls[0] -notmatch '--scope') "an elevated run asked for the user scope, which winget refuses there: $($r.Calls -join ' | ')"
+        $r = & $run $false 0 0 $false $false
+        Assert-True ($r.Ok -and $r.Calls.Count -eq 1 -and $r.Calls[0] -notmatch '--scope') "an install without -PerUser changed: $($r.Calls -join ' | ')"
+        $r = & $run $false 1 1 $false $true
+        Assert-True (-not $r.Ok -and $r.Calls.Count -eq 2) "a failed install was reported as installed: $($r.Calls -join ' | ')"
+    }
+    finally {
+        $script:IsElevated = $false
+        foreach ($n in 'PSP_TEST_USER_EXIT', 'PSP_TEST_PLAIN_EXIT') { Remove-Item -Path "Env:\$n" -ErrorAction SilentlyContinue }
+    }
+}
+
+Test-Case 'Get-ExternalCommandPath returns $null for a name that a function answers to, on both editions' {
+    function psp-shadowed-tool { 'text with "quotes", <brackets> and a | pipe' }
+    Assert-True ($null -eq (Get-ExternalCommandPath -CommandName 'psp-shadowed-tool')) 'a function was returned as a file path'
+    Assert-True ((Get-ExternalCommandPath -CommandName 'cmd') -like '*\cmd.exe') 'an application was not resolved to its file'
+}
+
+Test-Case 'Update-Profile -InstallMissingTools asks winget for per-user installers, never when elevated or already installed' {
+    Install-DownloadStub
+    $global:PspStubSums = (@('Microsoft.PowerShell_profile.ps1', 'theme.json', 'terminal-config.json') | ForEach-Object { '{0}  {1}' -f (Get-CommittedSha256 $_).ToLowerInvariant(), $_ }) -join "`n"
+    $wasAdmin = $script:PSP.IsAdmin
+    try {
+        Update-Profile -Ref v9.9.9 -ErrorAction SilentlyContinue *>&1 | Out-Null
+        Assert-True (Test-Path -LiteralPath $PROFILE) 'first update did not install the profile'
+        function Get-ProfileToolExecutablePath { param($Tool) $null = $Tool }
+        function Install-OhMyPoshPortable { }
+        function Test-WingetPackageInstalled { param($Id) $Id -eq 'sharkdp.bat' }
+        # The per-user installer of ripgrep fails here, as for a package that has none.
+        function winget { $line = $args -join ' '; $script:WingetCalls += $line; $global:LASTEXITCODE = if ($line -match 'ripgrep.+--scope user') { -1978335216 } else { 0 } }
+        $toolCount = @($script:ProfileTools).Count
+        $script:PSP.IsAdmin = $false
+        $script:WingetCalls = @()
+        Update-Profile -Ref v9.9.9 -InstallMissingTools -ErrorAction SilentlyContinue *>&1 | Out-Null
+        $scoped = @($script:WingetCalls | Where-Object { $_ -match '--scope user$' })
+        Assert-True ($scoped.Count -eq ($toolCount - 1) -and -not ($scoped -match 'sharkdp\.bat')) "per-user installers were not asked for: $($script:WingetCalls -join ' | ')"
+        $plain = @($script:WingetCalls | Where-Object { $_ -notmatch '--scope' })
+        Assert-True ($plain.Count -eq 2 -and ($plain -match 'sharkdp\.bat') -and ($plain -match 'ripgrep')) "the installed package or the one without a per-user installer was not installed the default way: $($script:WingetCalls -join ' | ')"
+        $script:PSP.IsAdmin = $true
+        $script:WingetCalls = @()
+        Update-Profile -Ref v9.9.9 -InstallMissingTools -ErrorAction SilentlyContinue *>&1 | Out-Null
+        Assert-True ($script:WingetCalls.Count -eq $toolCount -and -not ($script:WingetCalls -match '--scope')) "an elevated shell asked for the user scope: $($script:WingetCalls -join ' | ')"
+    }
+    finally {
+        $script:PSP.IsAdmin = $wasAdmin
+        $global:PspStubSums = $null
+    }
+}
+
+Test-Case 'The wizard reads a background opacity written with . or , in every culture, also from a resumed state' {
+    $image = Join-Path $script:Sandbox.Work 'background.png'
+    [System.IO.File]::WriteAllText($image, 'x', $utf8)
+    $saved = [System.Threading.Thread]::CurrentThread.CurrentCulture
+    foreach ($culture in 'nb-NO', 'de-DE', 'en-US') {
+        # One statement, because Windows PowerShell can restore the culture after each pipeline.
+        $got = & {
+            try {
+                [System.Threading.Thread]::CurrentThread.CurrentCulture = [System.Globalization.CultureInfo]::new($culture)
+                $state = [PSCustomObject]@{ Background = [PSCustomObject]@{ Path = $image; Opacity = 0.25 }; CompletedSteps = @('Background') }
+                [PSCustomObject]@{
+                    Dot     = ConvertTo-WizardNumber '0.15'
+                    Comma   = ConvertTo-WizardNumber '0,15'
+                    Text    = ConvertTo-WizardNumber 'abc'
+                    Empty   = ConvertTo-WizardNumber ''
+                    Resumed = (Resolve-WizardState -Saved $state).Background
+                }
+            }
+            finally { [System.Threading.Thread]::CurrentThread.CurrentCulture = $saved }
+        }
+        Assert-True ($got.Dot -eq 0.15 -and $got.Comma -eq 0.15) "0.15 was read as '$($got.Dot)' and 0,15 as '$($got.Comma)' under $culture"
+        Assert-True ($null -eq $got.Text -and $null -eq $got.Empty) "text was read as a number under $culture"
+        Assert-True ($null -ne $got.Resumed -and $got.Resumed.Opacity -eq 0.25) "the saved background was dropped under $culture"
+    }
+}
+
+Test-Case 'setup.ps1 records the user-settings.json it applied, so the first Update-Profile finds nothing to do' {
+    Install-DownloadStub
+    $global:PspStubSums = (@('Microsoft.PowerShell_profile.ps1', 'theme.json', 'terminal-config.json') | ForEach-Object { '{0}  {1}' -f (Get-CommittedSha256 $_).ToLowerInvariant(), $_ }) -join "`n"
+    try {
+        $out = & $setupPath -Ref v9.9.9 -CiMode -SkipWizard *>&1 | Out-String
+        Assert-True ($LASTEXITCODE -eq 0) "setup failed: $out"
+        $settings = Join-Path (Get-PspCacheDir) 'user-settings.json'
+        $recorded = Join-Path (Get-PspCacheDir) 'user-settings.applied.sha256'
+        Assert-True ((Test-Path -LiteralPath $recorded) -and (Get-Utf8FileText $recorded).Trim() -eq (Get-FileHash -LiteralPath $settings -Algorithm SHA256).Hash) 'setup did not record the user-settings.json it applied'
+        $out = Update-Profile -Ref v9.9.9 -ErrorAction SilentlyContinue *>&1 | Out-String
+        Assert-True ($out -match 'Profile is up to date' -and $out -notmatch 'applying config updates') "the first update after setup reported changes: $out"
+        # A Windows Terminal file that could not be changed, or a user-settings.json that does not parse, leaves no fingerprint,
+        # so the next update applies the overrides again.
+        $null = New-WtSettings -Json '{ "profiles": '
+        $out = & $setupPath -Ref v9.9.9 -CiMode -SkipWizard *>&1 | Out-String
+        Assert-True ($LASTEXITCODE -eq 0 -and $out -match 'Failed to configure Windows Terminal' -and -not (Test-Path -LiteralPath $recorded)) "a failed Windows Terminal step was recorded as applied: $out"
+        Remove-Item -LiteralPath (Join-Path $env:LOCALAPPDATA 'Packages') -Recurse -Force
+        $out = & $setupPath -Ref v9.9.9 -CiMode -SkipWizard *>&1 | Out-String
+        Assert-True ($LASTEXITCODE -eq 0 -and (Test-Path -LiteralPath $recorded)) "setup did not record the settings again: $out"
+        [System.IO.File]::WriteAllText($settings, '{ "windowsTerminal": ', $utf8)
+        $out = & $setupPath -Ref v9.9.9 -CiMode -SkipWizard *>&1 | Out-String
+        Assert-True ($LASTEXITCODE -eq 0 -and -not (Test-Path -LiteralPath $recorded)) "an unreadable user-settings.json was recorded as applied: $out"
+    }
+    finally { $global:PspStubSums = $null }
 }
 
 $script:Stopwatch.Stop()
