@@ -4,7 +4,7 @@
 $_pspStopwatch = [System.Diagnostics.Stopwatch]::StartNew()
 
 # Normalize known agent/AI env vars to AI_AGENT.
-if (-not [bool]$env:AI_AGENT -and ([bool]$env:AGENT_ID -or [bool]$env:CLAUDE_CODE -or [bool]$env:CODEX -or [bool]$env:CODEX_AGENT)) {
+if (-not [bool]$env:AI_AGENT -and ([bool]$env:AGENT_ID -or [bool]$env:CLAUDECODE -or [bool]$env:CODEX -or [bool]$env:CODEX_AGENT)) {
     $env:AI_AGENT = '1'
 }
 
@@ -592,6 +592,10 @@ function Get-ExternalCommandPath {
     if ($cmd.CommandType -eq 'Alias' -and $cmd.Definition -and $cmd.Definition -ne $CommandName) {
         return Get-ExternalCommandPath -CommandName $cmd.Definition
     }
+
+    # Only an application or a script file has a path; the definition of a function is script text, which the path check of
+    # Windows PowerShell rejects with an exception.
+    if ($cmd.CommandType -notin 'Application', 'ExternalScript') { return $null }
 
     $pathCandidates = @($cmd.Path, $cmd.Source, $cmd.Definition) |
     Where-Object { $_ -and [System.IO.Path]::IsPathRooted([string]$_) } |
@@ -2430,7 +2434,13 @@ function Update-Profile {
                 }
                 if ($PSCmdlet.ShouldProcess($tool.Name, "Install via winget (accepts the winget source and package agreements)")) {
                     Write-PspHost "  Installing $($tool.Name)..." -ForegroundColor Yellow
-                    winget install -e --id $tool.Id --source winget --accept-source-agreements --accept-package-agreements
+                    $wingetInstall = @('install', '-e', '--id', $tool.Id, '--source', 'winget', '--accept-source-agreements', '--accept-package-agreements')
+                    # The per-user installer needs no elevation; winget refuses that scope from an elevated shell, and a package that is
+                    # installed machine-wide would get a second copy next to it.
+                    $perUser = -not $script:PSP.IsAdmin -and -not (Test-WingetPackageInstalled -Id $tool.Id)
+                    if ($perUser) { winget @wingetInstall --scope user }
+                    # A package without a per-user installer is installed the way winget picks, which can ask for elevation.
+                    if (-not $perUser -or $LASTEXITCODE -ne 0) { winget @wingetInstall }
                     if ($LASTEXITCODE -eq 0 -or $LASTEXITCODE -eq -1978335185 -or $LASTEXITCODE -eq -1978335189) {
                         Write-PspHost "  $($tool.Name) installed." -ForegroundColor Green
                         $installedTools += $tool
@@ -3322,6 +3332,34 @@ function hb {
     }
     catch { Write-Output "$url (could not copy to the clipboard: $($_.Exception.Message))" }
 }
+
+# Run a tool that reads and writes UTF-8 (eza, bat, ripgrep, fzf, git, a command in a WSL distro) with the console code page and
+# $OutputEncoding set to UTF-8 for the call, so text PowerShell captures or pipes keeps its non-ASCII characters; the tool and its
+# arguments come in $args, and no parameter is declared, so an argument such as -e is never bound here.
+function Invoke-PspUtf8Native {
+    $tool = $args[0]
+    $toolArgs = if ($args.Count -gt 1) { $args[1..($args.Count - 1)] } else { @() }
+    $utf8 = [System.Text.UTF8Encoding]::new($false)
+    # Text piped into the tool is encoded with $OutputEncoding, which is ASCII in Windows PowerShell.
+    $OutputEncoding = $utf8
+    $previous = $null
+    try {
+        $current = [Console]::OutputEncoding
+        if ($current.CodePage -ne 65001) {
+            [Console]::OutputEncoding = $utf8
+            $previous = $current
+        }
+    }
+    catch { $previous = $null }
+    try {
+        if ($MyInvocation.ExpectingInput) { $input | & $tool @toolArgs }
+        else { & $tool @toolArgs }
+    }
+    finally {
+        if ($previous) { try { [Console]::OutputEncoding = $previous } catch { $null = $_ } }
+    }
+}
+
 # Search files or pipeline input with ripgrep when installed, otherwise Select-String.
 function grep {
     <#
@@ -3332,10 +3370,11 @@ function grep {
     if (-not $regex) { Write-Error "Usage: grep <regex> [dir] or <pipeline> | grep <regex>"; return }
     $hasInput = $MyInvocation.ExpectingInput
     if (Get-Command rg -CommandType Application -ErrorAction Ignore) {
-        # -e keeps a pattern that starts with '-' from being read as an option.
-        if ($dir) { rg -e $regex -- $dir }
-        elseif ($hasInput) { $input | rg -e $regex }
-        else { rg -e $regex -- . }
+        # -e keeps a pattern that starts with '-' from being read as an option; '--' is quoted because a bare one ends the
+        # parameters of the PowerShell call and never reaches ripgrep.
+        if ($dir) { Invoke-PspUtf8Native rg -e $regex '--' $dir }
+        elseif ($hasInput) { $input | Invoke-PspUtf8Native rg -e $regex }
+        else { Invoke-PspUtf8Native rg -e $regex '--' . }
     }
     else {
         if ($dir) { Get-ChildItem -LiteralPath $dir -Recurse -File | Select-String -Pattern $regex }
@@ -3678,21 +3717,21 @@ if (Find-ProfileExecutable -Name 'eza') {
         .SYNOPSIS
         Eza listing with hidden.
         #>
-        eza -a --icons=auto @args
+        Invoke-PspUtf8Native eza -a --icons=auto @args
     }
     function ll {
         <#
         .SYNOPSIS
         Eza long + git listing.
         #>
-        eza -la --icons=auto --git @args
+        Invoke-PspUtf8Native eza -la --icons=auto --git @args
     }
     function lt {
         <#
         .SYNOPSIS
         Eza tree listing.
         #>
-        eza --tree --icons=auto --level=2 @args
+        Invoke-PspUtf8Native eza --tree --icons=auto --level=2 @args
     }
 }
 else {
@@ -3730,7 +3769,7 @@ if (Find-ProfileExecutable -Name 'bat') {
         .SYNOPSIS
         Syntax-highlighted viewer (bat).
         #>
-        bat --paging=never @args
+        Invoke-PspUtf8Native bat --paging=never @args
     }
 }
 else {
@@ -4313,8 +4352,8 @@ if (Find-ProfileExecutable -Name 'wsl.exe') {
         }
         $oldTitle = Push-TabTitle "wsl: $distro"
         try {
-            if ($MyInvocation.ExpectingInput) { $input | & wsl.exe @args }
-            else { & wsl.exe @args }
+            if ($MyInvocation.ExpectingInput) { $input | Invoke-PspUtf8Native wsl.exe @args }
+            else { Invoke-PspUtf8Native wsl.exe @args }
         }
         finally { Pop-TabTitle $oldTitle }
     }
@@ -4375,7 +4414,7 @@ if (Find-ProfileExecutable -Name 'wsl.exe') {
         if ($Distro) { $wslArgs += '-d', $Distro }
         # -e runs wslpath without the distro's shell, so $(...) or backticks in a path are never evaluated.
         $wslArgs += '-e', 'wslpath', '-a', '--', $normalized
-        $result = (& wsl.exe @wslArgs 2>&1)
+        $result = (Invoke-PspUtf8Native wsl.exe @wslArgs 2>&1)
         if ($LASTEXITCODE -ne 0) { Write-Error ($result -join ' '); return }
         ($result | Select-Object -First 1).ToString().Trim()
     }
@@ -4395,7 +4434,7 @@ if (Find-ProfileExecutable -Name 'wsl.exe') {
         $wslArgs = @()
         if ($Distro) { $wslArgs += '-d', $Distro }
         $wslArgs += '-e', 'wslpath', '-w', '--', $normalized
-        $result = (& wsl.exe @wslArgs 2>&1)
+        $result = (Invoke-PspUtf8Native wsl.exe @wslArgs 2>&1)
         if ($LASTEXITCODE -ne 0) { Write-Error ($result -join ' '); return }
         ($result | Select-Object -First 1).ToString().Trim()
     }
@@ -4494,7 +4533,7 @@ if (Find-ProfileExecutable -Name 'wsl.exe') {
         if (Get-Command eza -CommandType Application -ErrorAction Ignore) {
             $ezaArgs = @('--tree', "--level=$Depth", '--icons=auto', '--git-ignore')
             if ($All) { $ezaArgs += '-a' }
-            & eza @ezaArgs $unc
+            Invoke-PspUtf8Native eza @ezaArgs $unc
         }
         else {
             # Render the fallback PowerShell tree using directory-relative depth.
@@ -5852,7 +5891,7 @@ function Stop-ListeningPort {
         $lines = $rows | ForEach-Object {
             ('{0,-7} {1,-20} {2,-8} {3}' -f $_.Port, $_.Address, $_.PID, $_.Process)
         }
-        $picked = $lines | fzf --multi --header='Tab to multi-select, Enter to kill' --prompt='killport> '
+        $picked = $lines | Invoke-PspUtf8Native fzf --multi --header='Tab to multi-select, Enter to kill' --prompt='killport> '
         if (-not $picked) { Write-PspHost 'Nothing selected.' -ForegroundColor DarkGray; return }
         foreach ($line in @($picked)) {
             # PID is the third whitespace-separated column.
@@ -7374,10 +7413,10 @@ function gcof {
     if (-not (Get-Command git -ErrorAction Ignore)) { Write-Error 'git is not installed'; return }
     if (-not (Get-Command fzf -ErrorAction Ignore)) { Write-Error 'fzf is not installed (winget install junegunn.fzf)'; return }
     # Full ref names: a short name lists origin/HEAD as 'origin' and a detached HEAD as a pseudo-branch.
-    $branches = git for-each-ref --format='%(refname)' refs/heads refs/remotes 2>$null |
+    $branches = Invoke-PspUtf8Native git for-each-ref --format='%(refname)' refs/heads refs/remotes 2>$null |
         Where-Object { $_ -and $_ -notmatch '/HEAD$' } | ForEach-Object { $_ -replace '^refs/(heads|remotes)/', '' }
     if (-not $branches) { Write-Error 'No branches found'; return }
-    $selected = $branches | fzf --height 40% --reverse --prompt 'checkout> '
+    $selected = $branches | Invoke-PspUtf8Native fzf --height 40% --reverse --prompt 'checkout> '
     if ($selected) {
         $clean = ($selected -replace '^origin/', '').Trim()
         # git would read such a name as an option: a remote branch named -f would discard local changes.

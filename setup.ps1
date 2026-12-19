@@ -10,8 +10,9 @@
 
     No administrator rights are needed: the Nerd Font is installed for the current user and the telemetry
     opt-out is set for the current user (both machine-wide when the shell is elevated). winget installs
-    eza, zoxide, fzf, bat and ripgrep and accepts the winget source and package agreements for you. Oh My Posh
-    is installed as the pinned portable release build (SHA-256 and signer checked), with winget as the fallback.
+    eza, zoxide, fzf, bat and ripgrep with their per-user installers and accepts the winget source and package
+    agreements for you. Oh My Posh is installed as the pinned portable release build (SHA-256 and signer
+    checked), with winget as the fallback.
 
     Each run is logged to %LOCALAPPDATA%\PowerShellProfile\logs\setup-<timestamp>.log. Use -WhatIf to see the
     changes without making them, and Uninstall-Profile to revert them.
@@ -109,7 +110,7 @@ $ErrorActionPreference = 'Stop'
 $callerScriptVariables = if ($PSCommandPath) { $null } else { @(Get-Variable -Scope Script -ErrorAction Ignore | ForEach-Object { $_.Name }) }
 
 # Normalize known agent env vars to AI_AGENT (same as profile).
-if (-not [bool]$env:AI_AGENT -and ([bool]$env:AGENT_ID -or [bool]$env:CLAUDE_CODE -or [bool]$env:CODEX -or [bool]$env:CODEX_AGENT)) {
+if (-not [bool]$env:AI_AGENT -and ([bool]$env:AGENT_ID -or [bool]$env:CLAUDECODE -or [bool]$env:CODEX -or [bool]$env:CODEX_AGENT)) {
     $env:AI_AGENT = '1'
 }
 
@@ -391,7 +392,7 @@ $script:SharedFunctionNames = @(
     'Read-WtChangeManifest', 'Save-WtChangeManifest', 'Add-WtChangeRecord', 'Set-WtRecordedValue', 'Set-WtRecordedArrayItem',
     'Set-WtRecordedKeybinding', 'Set-WtRecordedNoLogo', 'Update-WindowsTerminalSettingsFile', 'Get-OhMyPoshExecutablePath',
     'Get-PspUserSettingsTemplate', 'Merge-PspUserSettings', 'Test-PspTrustedThemeUrl', 'Read-UserSettingsForWrite', 'Get-PspShellPath',
-    'Get-WtProfileList', 'Test-PspProfileFile', 'Get-PspOriginalProfileSource'
+    'Get-WtProfileList', 'Test-PspProfileFile', 'Get-PspOriginalProfileSource', 'Test-WingetPackageInstalled'
 )
 # Helpers newer than 1.0.0 are loaded when the verified profile defines them, so setup can still install an older release with -Ref.
 $script:OptionalSharedFunctionNames = @(
@@ -643,6 +644,15 @@ function Read-WizardYesNo {
     return ($raw -match '^(?i:y|yes)$')
 }
 
+# Read a decimal number written with '.' or ',' the same way in every culture; returns $null for anything else.
+function ConvertTo-WizardNumber {
+    param([AllowNull()][object]$Value)
+    $number = 0.0
+    $text = ([string]$Value).Trim() -replace ',', '.'
+    if ([double]::TryParse($text, [System.Globalization.NumberStyles]::Float, [System.Globalization.CultureInfo]::InvariantCulture, [ref]$number)) { return $number }
+    return $null
+}
+
 # Rebuild resumed wizard choices from the curated lists and range checks, so an edited state file cannot inject values.
 function Resolve-WizardState {
     param([AllowNull()][object]$Saved)
@@ -689,8 +699,8 @@ function Resolve-WizardState {
     if ($readline -in 'default', 'scheme') { $valid.PSReadLine = $readline }
     $background = Get-PspProp $Saved 'Background'
     $bgPath = [string](Get-PspProp $background 'Path')
-    $bgOpacity = 0.0
-    if ($bgPath -and (Test-Path -LiteralPath $bgPath -PathType Leaf) -and [double]::TryParse([string](Get-PspProp $background 'Opacity'), [ref]$bgOpacity) -and $bgOpacity -ge 0.05 -and $bgOpacity -le 0.5) {
+    $bgOpacity = ConvertTo-WizardNumber (Get-PspProp $background 'Opacity')
+    if ($bgPath -and (Test-Path -LiteralPath $bgPath -PathType Leaf) -and $null -ne $bgOpacity -and $bgOpacity -ge 0.05 -and $bgOpacity -le 0.5) {
         $valid.Background = @{ Path = (Resolve-Path -LiteralPath $bgPath).ProviderPath; Opacity = $bgOpacity }
     }
     $editor = [string](Get-PspProp $Saved 'Editor')
@@ -1006,8 +1016,8 @@ function Start-InstallWizard {
             if ($bgPath -and (Test-Path -LiteralPath $bgPath -PathType Leaf)) {
                 $opRaw = Read-Host '  Opacity 0.05-0.50 (Enter = 0.10)'
                 $op = 0.10
-                $tmp = 0.0
-                if ($opRaw -and [double]::TryParse($opRaw, [ref]$tmp) -and $tmp -ge 0.05 -and $tmp -le 0.50) { $op = $tmp }
+                $typed = ConvertTo-WizardNumber $opRaw
+                if ($null -ne $typed -and $typed -ge 0.05 -and $typed -le 0.50) { $op = $typed }
                 $choices.Background = @{ Path = (Resolve-Path -LiteralPath $bgPath).ProviderPath; Opacity = $op }
             }
             else { Write-PspHost '  (no file found; skipping)' -ForegroundColor Yellow }
@@ -1258,7 +1268,9 @@ function Install-WingetPackage {
         [Parameter(Mandatory)]
         [string]$Name,
         [Parameter(Mandatory)]
-        [string]$Id
+        [string]$Id,
+        # Ask for the per-user installer of a package that is not installed yet, which needs no elevation.
+        [switch]$PerUser
     )
     $winget = Get-Command winget -CommandType Application -ErrorAction Ignore | Select-Object -First 1
     if (-not $winget) {
@@ -1266,7 +1278,15 @@ function Install-WingetPackage {
         return $false
     }
     if (-not $PSCmdlet.ShouldProcess($Name, "Install with winget ($Id), accepting the winget source and package agreements")) { return $true }
-    $result = Invoke-SetupNative -FilePath $winget.Source -ArgumentList @('install', '-e', '--id', $Id, '--source', 'winget', '--accept-source-agreements', '--accept-package-agreements')
+    $installArgs = @('install', '-e', '--id', $Id, '--source', 'winget', '--accept-source-agreements', '--accept-package-agreements')
+    $result = $null
+    # winget refuses the user scope from an elevated shell, and a package that is installed machine-wide would get a second copy next to it.
+    if ($PerUser -and -not $script:IsElevated -and -not (Test-WingetPackageInstalled -Id $Id)) {
+        $result = Invoke-SetupNative -FilePath $winget.Source -ArgumentList ($installArgs + @('--scope', 'user'))
+        # A package without a per-user installer is installed the way winget picks, which can ask for elevation.
+        if ($result.ExitCode -ne 0) { $result = $null }
+    }
+    if (-not $result) { $result = Invoke-SetupNative -FilePath $winget.Source -ArgumentList $installArgs }
     if ($result.ExitCode -eq 0) {
         Write-PspHost "  $Name installed." -ForegroundColor Green
         return $true
@@ -1550,9 +1570,12 @@ function Invoke-SetupInstall {
     # Apply user-settings.json overrides (never downloaded, never overwritten).
     $overrides = [PSCustomObject]@{ Managed = $true }
     $userSettingsUnreadable = $false
+    $appliedUserSettingsHash = $null
     if (Test-Path -LiteralPath $userSettingsPath) {
         try {
+            $readUserSettingsHash = (Get-FileHash -LiteralPath $userSettingsPath -Algorithm SHA256).Hash
             $overrides = Merge-PspUserSettings -UserSettings (Read-JsonFile $userSettingsPath) -ThemeConfig $profileConfig -TerminalConfig $terminalConfig
+            $appliedUserSettingsHash = $readUserSettingsHash
             Write-PspHost "User overrides applied from user-settings.json" -ForegroundColor DarkGray
         }
         catch {
@@ -1588,6 +1611,7 @@ function Invoke-SetupInstall {
         if ($PSCmdlet.ShouldProcess($userSettingsPath, 'Create the user-settings.json template')) {
             Write-Utf8FileAtomic -Path $userSettingsPath -Content (Get-PspUserSettingsTemplate)
             Write-PspHost "  User settings template created at [$userSettingsPath]" -ForegroundColor Green
+            $appliedUserSettingsHash = (Get-FileHash -LiteralPath $userSettingsPath -Algorithm SHA256).Hash
         }
     }
     else {
@@ -1696,7 +1720,7 @@ function Invoke-SetupInstall {
         Write-PspHost "  CI mode: skipping eza install." -ForegroundColor DarkGray
     }
     else {
-        $ezaInstalled = Install-WingetPackage -Name "eza" -Id "eza-community.eza"
+        $ezaInstalled = Install-WingetPackage -Name "eza" -Id "eza-community.eza" -PerUser
     }
     # Terminal-Icons is not used by this profile (eza shows icons); remove it only when the user says so.
     if ($script:CanPrompt -and -not $WhatIfPreference -and (Get-Module -ListAvailable -Name Terminal-Icons)) {
@@ -1718,7 +1742,7 @@ function Invoke-SetupInstall {
         Write-PspHost "  CI mode: skipping zoxide install." -ForegroundColor DarkGray
     }
     else {
-        $zoxideInstalled = Install-WingetPackage -Name "zoxide" -Id "ajeetdsouza.zoxide"
+        $zoxideInstalled = Install-WingetPackage -Name "zoxide" -Id "ajeetdsouza.zoxide" -PerUser
     }
 
     # fzf + PSFzf Install (fuzzy finder for history and file search)
@@ -1728,7 +1752,7 @@ function Invoke-SetupInstall {
         Write-PspHost "  CI mode: skipping fzf and PSFzf install." -ForegroundColor DarkGray
     }
     else {
-        $fzfInstalled = Install-WingetPackage -Name "fzf" -Id "junegunn.fzf"
+        $fzfInstalled = Install-WingetPackage -Name "fzf" -Id "junegunn.fzf" -PerUser
         if (-not (Get-Module -ListAvailable -Name PSFzf)) {
             $psfzfVersion = (Get-PspComponentPins).PSFzf
             if ($PSCmdlet.ShouldProcess("PSFzf $psfzfVersion", 'Install PowerShell module from the PowerShell Gallery (CurrentUser)')) {
@@ -1754,7 +1778,7 @@ function Invoke-SetupInstall {
         Write-PspHost "  CI mode: skipping bat install." -ForegroundColor DarkGray
     }
     else {
-        $batInstalled = Install-WingetPackage -Name "bat" -Id "sharkdp.bat"
+        $batInstalled = Install-WingetPackage -Name "bat" -Id "sharkdp.bat" -PerUser
     }
 
     # ripgrep Install (fast recursive grep, used by the grep function)
@@ -1764,7 +1788,7 @@ function Invoke-SetupInstall {
         Write-PspHost "  CI mode: skipping ripgrep install." -ForegroundColor DarkGray
     }
     else {
-        $rgInstalled = Install-WingetPackage -Name "ripgrep" -Id "BurntSushi.ripgrep.MSVC"
+        $rgInstalled = Install-WingetPackage -Name "ripgrep" -Id "BurntSushi.ripgrep.MSVC" -PerUser
     }
 
     # Apply font, theme and appearance to every Windows Terminal variant through the change-recording writer used by Update-Profile.
@@ -1793,6 +1817,7 @@ function Invoke-SetupInstall {
         if ($null -eq $wtTheme) { $wtTheme = [PSCustomObject]@{} }
         Set-PspProp $wtTheme 'colorScheme' $ColorScheme
     }
+    $terminalFailed = $false
     foreach ($wtSettingsPath in $wtSettingsPaths) {
         try {
             $wtArgs = @{
@@ -1810,6 +1835,7 @@ function Invoke-SetupInstall {
             }
         }
         catch {
+            $terminalFailed = $true
             Write-PspHost "  Failed to configure Windows Terminal ($wtSettingsPath): $_" -ForegroundColor Red
         }
     }
@@ -1833,6 +1859,17 @@ function Invoke-SetupInstall {
             if ($script:SourceCommit) { Write-Utf8FileAtomic -Path (Join-Path $configCachePath 'applied-commit.sha') -Content $script:SourceCommit }
         }
         catch { Write-PspHost "  Could not record the install state: $_" -ForegroundColor Yellow }
+    }
+    # Update-Profile compares user-settings.json with this fingerprint, so the first update after setup does not report the file as
+    # changed and restart the terminal. No fingerprint is left when the file could not be read or a Windows Terminal step failed,
+    # so that update applies the overrides again.
+    $appliedStatePath = Join-Path $configCachePath 'user-settings.applied.sha256'
+    if ($profileInstalled -and $PSCmdlet.ShouldProcess($appliedStatePath, 'Record the applied user-settings.json')) {
+        try {
+            if ($appliedUserSettingsHash -and -not $terminalFailed) { Write-Utf8FileAtomic -Path $appliedStatePath -Content $appliedUserSettingsHash }
+            elseif (Test-Path -LiteralPath $appliedStatePath) { Remove-Item -LiteralPath $appliedStatePath -Force }
+        }
+        catch { Write-PspHost "  Could not record the applied user-settings.json: $_" -ForegroundColor Yellow }
     }
 
     # Base the final result on profile installation while reporting optional tool failures as warnings.

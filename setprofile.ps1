@@ -25,7 +25,7 @@ Set-StrictMode -Version 1.0
 $ErrorActionPreference = 'Stop'
 
 # Normalize known agent env vars to AI_AGENT (same as the profile).
-if (-not [bool]$env:AI_AGENT -and ([bool]$env:AGENT_ID -or [bool]$env:CLAUDE_CODE -or [bool]$env:CODEX -or [bool]$env:CODEX_AGENT)) { $env:AI_AGENT = '1' }
+if (-not [bool]$env:AI_AGENT -and ([bool]$env:AGENT_ID -or [bool]$env:CLAUDECODE -or [bool]$env:CODEX -or [bool]$env:CODEX_AGENT)) { $env:AI_AGENT = '1' }
 $source = if ($PSScriptRoot) { Join-Path $PSScriptRoot 'Microsoft.PowerShell_profile.ps1' } else { $null }
 if (-not $source -or -not (Test-Path -LiteralPath $source -PathType Leaf)) {
     Write-Error "Cannot find profile script. Run this script from the repo directory (e.g. .\setprofile.ps1)." -ErrorAction Continue
