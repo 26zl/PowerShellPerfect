@@ -63,8 +63,12 @@ if ($_pspIsWindowsOS) {
 }
 else { $isAdmin = $false }
 
-# Protect core Windows processes from profile process-killing commands.
-$script:ProtectedProcessNames = @('System', 'Idle', 'Registry', 'csrss', 'wininit', 'winlogon', 'services', 'lsass', 'smss', 'svchost', 'dwm')
+# Tell whether a name belongs to a core Windows process that the process-killing commands never stop; the names sit in the function,
+# so the check also holds when a script file calls a command and the profile's script-scope variables are out of reach.
+function Test-PspProtectedProcess {
+    param([string]$Name)
+    $Name -in 'System', 'Idle', 'Registry', 'csrss', 'wininit', 'winlogon', 'services', 'lsass', 'smss', 'svchost', 'dwm'
+}
 
 # Define tool installation, upgrade, cache, and version metadata.
 $script:ProfileTools = @(
@@ -3581,7 +3585,7 @@ function pkill {
     # Reject bare wildcards that could match every process.
     if ($Name -match '^[\*\?\.\s]+$') { Write-Error "pkill: refusing to match every process. Pass a specific name."; return }
     $procs = @(Get-Process -Name $Name -ErrorAction SilentlyContinue |
-        Where-Object { $_.Id -gt 4 -and $_.Id -ne $PID -and $script:ProtectedProcessNames -notcontains $_.ProcessName })
+        Where-Object { $_.Id -gt 4 -and $_.Id -ne $PID -and -not (Test-PspProtectedProcess $_.ProcessName) })
     if (-not $procs) { Write-Warning "pkill: no killable process matching '$Name'."; return }
     if ($Name -match '[\*\?\[]' -and -not $Force -and -not $WhatIfPreference) {
         $names = ($procs | Select-Object -ExpandProperty ProcessName -Unique | Sort-Object) -join ', '
@@ -5845,7 +5849,7 @@ function killport {
             continue
         }
         $proc = Get-Process -Id $procId -ErrorAction SilentlyContinue
-        if ($proc -and $script:ProtectedProcessNames -contains $proc.ProcessName) {
+        if ($proc -and (Test-PspProtectedProcess $proc.ProcessName)) {
             Write-Warning "Port $Port belongs to $($proc.ProcessName) (PID $procId), a core Windows process; stopping it can crash or restart Windows. Skipping."
             continue
         }
@@ -5906,7 +5910,7 @@ function Stop-ListeningPort {
         if (-not $selected) { Write-PspHost 'Nothing selected.' -ForegroundColor DarkGray; return }
     }
     foreach ($row in $selected) {
-        if ($row.PID -le 4 -or $script:ProtectedProcessNames -contains $row.Process) {
+        if ($row.PID -le 4 -or (Test-PspProtectedProcess $row.Process)) {
             Write-Warning "Skipping core Windows process $($row.Process) (PID $($row.PID)) on port $($row.Port)."
             continue
         }
@@ -6063,7 +6067,7 @@ function Stop-StuckProcess {
             $p = Get-Process -Id $procId -ErrorAction SilentlyContinue
             if (-not $p) { Write-PspHost "PID $procId already gone." -ForegroundColor DarkGray; continue }
             # Never escalate termination for core processes, system PIDs or this session.
-            if ($procId -le 4 -or $script:ProtectedProcessNames -contains $p.ProcessName) {
+            if ($procId -le 4 -or (Test-PspProtectedProcess $p.ProcessName)) {
                 Write-Warning "Refusing to stop protected system process: $($p.ProcessName) (PID $procId)."
                 continue
             }

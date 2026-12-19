@@ -888,6 +888,25 @@ Test-Case 'killport refuses protected system processes' {
     Assert-True ($script:Stopped.Count -eq 0) 'protected process was stopped'
 }
 
+Test-Case 'pkill, killport and Stop-StuckProcess refuse core Windows processes when a script file calls them' {
+    # No Windows process has the ID 999999999: process IDs are multiples of 4.
+    $global:PspStopped = [System.Collections.Generic.List[string]]::new()
+    function Get-NetTCPConnection { [PSCustomObject]@{ OwningProcess = 999999999; LocalPort = 135 } }
+    function Get-Process { [PSCustomObject]@{ Id = 999999999; ProcessName = 'svchost' } }
+    function Stop-Process { $global:PspStopped.Add('Stop-Process') }
+    function taskkill.exe { $global:PspStopped.Add('taskkill') }
+    # A script file run on its own has its own script scope, so the commands cannot see the profile's script-scope variables there.
+    $caller = Join-Path $script:Sandbox.Work 'caller.ps1'
+    $lines = 'pkill svchost -Confirm:$false 3>&1 6>$null', 'killport 135 -Confirm:$false 3>&1 6>$null', 'Stop-StuckProcess -Name svchost -Confirm:$false 3>&1 6>$null'
+    [System.IO.File]::WriteAllLines($caller, $lines, $utf8)
+    try {
+        $warnings = @(& $caller | ForEach-Object { [string]$_ }) -join ' | '
+        Assert-True ($global:PspStopped.Count -eq 0) "a core Windows process was stopped from a script file: $($global:PspStopped -join ', ')"
+        Assert-True ($warnings -match 'no killable process' -and $warnings -match 'a core Windows process' -and $warnings -match 'Refusing to stop protected system process') "a command did not refuse: $warnings"
+    }
+    finally { Remove-Variable -Name PspStopped -Scope Global -ErrorAction SilentlyContinue }
+}
+
 Test-Case 'pkill refuses match-everything patterns' {
     $err = $null
     pkill '*' -ErrorAction SilentlyContinue -ErrorVariable err
