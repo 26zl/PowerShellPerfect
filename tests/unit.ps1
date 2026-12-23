@@ -1638,6 +1638,8 @@ Test-Case 'Update-Profile saves profile.original.ps1 before rotation, which keep
         $stamped = @(Get-ChildItem -LiteralPath $d -Filter 'oldprofile.*.ps1' | Where-Object { $_.Name -match '^oldprofile\.\d{8}-\d{6}\.ps1$' })
         Assert-True ($stamped.Count -eq 5) "expected 5 timestamped backups, found $($stamped.Count)"
         Assert-True (Test-Path -LiteralPath (Join-Path $d 'oldprofile.keep.ps1')) 'a backup without a timestamp was rotated away'
+        Assert-True (@(Get-ChildItem -LiteralPath $d -Filter '.psp-new-*' -Force).Count -eq 0) 'a staged profile copy was left behind'
+        Assert-True ((Get-FileHash -LiteralPath (Join-Path $d 'Microsoft.PowerShell_profile.ps1') -Algorithm SHA256).Hash -eq (Get-CommittedSha256 'Microsoft.PowerShell_profile.ps1')) 'the installed profile is not the downloaded one'
     }
     finally { $global:PspStubSums = $null }
 }

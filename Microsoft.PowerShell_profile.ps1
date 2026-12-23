@@ -2206,13 +2206,27 @@ function Update-Profile {
                             }
                             catch { Write-Warning "Could not back up $target before update: $_" }
                         }
+                        $staged = $null
                         try {
-                            Copy-Item -LiteralPath $tempProfile -Destination $target -Force -ErrorAction Stop
+                            # Stage next to the target and move it over, so an interrupted copy never leaves a partial profile; a symlinked profile is written through.
+                            $targetItem = Get-Item -LiteralPath $target -Force -ErrorAction SilentlyContinue
+                            if ($targetItem -and $targetItem.LinkType) {
+                                Copy-Item -LiteralPath $tempProfile -Destination $target -Force -ErrorAction Stop
+                            }
+                            else {
+                                $staged = Join-Path $dir ('.psp-new-' + [System.IO.Path]::GetRandomFileName() + '.ps1')
+                                Copy-Item -LiteralPath $tempProfile -Destination $staged -Force -ErrorAction Stop
+                                Move-Item -LiteralPath $staged -Destination $target -Force -ErrorAction Stop
+                                $staged = $null
+                            }
                             $copySuccess++
                         }
                         catch {
                             $copyFailed += $target
                             Write-Warning "Failed to copy profile to ${target}: $_"
+                        }
+                        finally {
+                            if ($staged) { Remove-Item -LiteralPath $staged -Force -ErrorAction SilentlyContinue }
                         }
                     }
                 }
