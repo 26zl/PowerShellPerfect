@@ -1,0 +1,9 @@
+title = "PowerShellPerfect gitleaks config"
+
+[extend]
+useDefault = true
+
+[[allowlists]]
+description = "The public jwt.io sample token (sub 1234567890), used as test input for the jwtd command"
+regexTarget = "match"
+regexes = ['''eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9\.eyJzdWIiOiIxMjM0NTY3ODkwI''']
