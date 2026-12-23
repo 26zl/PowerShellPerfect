@@ -1644,6 +1644,28 @@ Test-Case 'Update-Profile saves profile.original.ps1 before rotation, which keep
     finally { $global:PspStubSums = $null }
 }
 
+Test-Case 'Update-Profile, setprofile.ps1 and setup.ps1 write through a symlinked profile and keep the link' {
+    Install-DownloadStub
+    $global:PspStubSums = (@('Microsoft.PowerShell_profile.ps1', 'theme.json', 'terminal-config.json') | ForEach-Object { '{0}  {1}' -f (Get-CommittedSha256 $_).ToLowerInvariant(), $_ }) -join "`n"
+    try {
+        $d = $script:Sandbox.Ps7Dir
+        $real = Join-Path $script:Sandbox.Work 'dotfiles-profile.ps1'
+        $link = Join-Path $d 'Microsoft.PowerShell_profile.ps1'
+        foreach ($round in 'setprofile', 'update', 'setup') {
+            Remove-Item -LiteralPath $link -Force -ErrorAction SilentlyContinue
+            [System.IO.File]::WriteAllText($real, "### PowerShell Profile (26zl)`r`n# dotfiles copy", $utf8)
+            try { $null = New-Item -ItemType SymbolicLink -Path $link -Target $real -ErrorAction Stop }
+            catch { throw "this test needs permission to create symlinks (administrator or Developer Mode): $($_.Exception.Message)" }
+            if ($round -eq 'setprofile') { & (Join-Path $repoRoot 'setprofile.ps1') *> $null }
+            elseif ($round -eq 'setup') { $null = & $setupPath -LocalRepo $repoRoot -CiMode -SkipWizard *>&1 | Out-String }
+            else { Update-Profile -Ref v9.9.9 -ErrorAction SilentlyContinue *>&1 | Out-Null }
+            Assert-True ([bool](Get-Item -LiteralPath $link -Force).LinkType) "$round replaced the symlinked profile with a plain file"
+            Assert-True ([System.IO.File]::ReadAllText($real) -match 'PowerShell Profile \(26zl\)' -and [System.IO.File]::ReadAllText($real) -notmatch 'dotfiles copy') "$round did not write the new profile through the link"
+        }
+    }
+    finally { $global:PspStubSums = $null }
+}
+
 Test-Case 'setup.ps1 stops with exit code 2 and installs nothing when the wizard summary is declined' {
     # setup.ps1 runs in its own script scope, so the answers live in a global queue.
     $global:PspWizardQueue = [System.Collections.Generic.Queue[string]]::new()

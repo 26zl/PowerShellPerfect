@@ -1412,8 +1412,13 @@ function Install-ProfileFiles {
                     Sort-Object Name -Descending | Select-Object -Skip 5 |
                     ForEach-Object { Remove-Item -LiteralPath $_.FullName -Force -ErrorAction SilentlyContinue }
             }
-            Move-Item -LiteralPath $staged -Destination $targetProfile -Force
-            $staged = $null
+            # A symlinked profile (for example from a dotfiles repo) is written through so the link survives.
+            $targetItem = Get-Item -LiteralPath $targetProfile -Force -ErrorAction SilentlyContinue
+            if ($targetItem -and $targetItem.LinkType) { Copy-Item -LiteralPath $staged -Destination $targetProfile -Force }
+            else {
+                Move-Item -LiteralPath $staged -Destination $targetProfile -Force
+                $staged = $null
+            }
             Write-PspHost "  Profile installed at [$targetProfile]" -ForegroundColor Green
 
             # Create starter user override file if it doesn't exist (never overwrite)
