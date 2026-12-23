@@ -1828,9 +1828,40 @@ Test-Case 'The history filter drops newer token shapes and keeps ordinary lines'
         ('az storage blob list --connection-string ''' + 'AccountKey=' + ('c' * 12) + '''')
         ('curl ''https://acct.blob.core.windows.net/c/f?sv=2024&' + 'sig=' + ('d' * 24) + '''')
         ('$env:DB_' + 'PASS = ''x''')
+        ('echo ' + 'npm_' + ('e' * 36))
+        ('echo ' + 'hf_' + ('f' * 34))
     )
     foreach ($line in $lines) { Assert-True (-not (Test-ProfileHistorySafeLine -Line $line)) "kept in history: $line" }
     Assert-True (Test-ProfileHistorySafeLine -Line 'Get-ChildItem -Path C:\work') 'an ordinary line was dropped'
+}
+
+Test-Case 'Commands refuse option-like and malformed input instead of passing it on' {
+    $refused = {
+        param([scriptblock]$Call)
+        try { & $Call 6>$null | Out-Null; $false } catch { $true }
+    }
+    Assert-True (& $refused { nscan -Target '-oN' -ErrorAction Stop }) 'nscan accepted a target that starts with a dash'
+    Assert-True (& $refused { ipinfo -IpAddress 'a/b?x=1' -ErrorAction Stop }) 'ipinfo accepted something that is not an IP address'
+    Assert-True (& $refused { watch -Command { 1 } -Interval 0 }) 'watch accepted an interval of 0'
+    Assert-True (& $refused { Stop-StuckProcess -Name '*' -WhatIf -ErrorAction Stop }) 'Stop-StuckProcess accepted a bare wildcard'
+}
+
+Test-Case 'Test-PspLoopbackAddress tells loopback from LAN binds' {
+    foreach ($a in 'localhost', '127.0.0.1', '127.1.2.3', '::1') { Assert-True (Test-PspLoopbackAddress -Address $a) "$a is loopback" }
+    foreach ($a in '0.0.0.0', '192.168.1.5', '::') { Assert-True (-not (Test-PspLoopbackAddress -Address $a)) "$a is not loopback" }
+}
+
+Test-Case 'checksum ignores whitespace around the expected hash and psym finds files under a folder with brackets' {
+    $f = Join-Path $script:Sandbox.Work 'sum.txt'
+    [System.IO.File]::WriteAllText($f, 'abc', $utf8)
+    $h = (Get-FileHash -LiteralPath $f -Algorithm SHA256).Hash
+    $out = checksum -File $f -Expected ("  $h  `r`n") 6>&1 | Out-String
+    Assert-True ($out -notmatch 'MISMATCH') 'a padded hash was reported as a mismatch'
+    $dir = Join-Path $script:Sandbox.Work 'proj[1]'
+    New-Item -ItemType Directory -Path $dir -Force | Out-Null
+    [System.IO.File]::WriteAllText((Join-Path $dir 'm.ps1'), 'function Get-BracketThing { }', $utf8)
+    $found = psym -Pattern 'Get-BracketThing' -Root $dir 6>&1 | Out-String
+    Assert-True ($found -match 'Get-BracketThing') 'psym found nothing under a folder whose name has brackets'
 }
 
 Test-Case 'Uninstall-Profile restores the original once and then leaves a profile that is not this one alone' {
