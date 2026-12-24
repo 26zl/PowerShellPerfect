@@ -1638,6 +1638,30 @@ Test-Case 'Update-Profile saves profile.original.ps1 before rotation, which keep
         $stamped = @(Get-ChildItem -LiteralPath $d -Filter 'oldprofile.*.ps1' | Where-Object { $_.Name -match '^oldprofile\.\d{8}-\d{6}\.ps1$' })
         Assert-True ($stamped.Count -eq 5) "expected 5 timestamped backups, found $($stamped.Count)"
         Assert-True (Test-Path -LiteralPath (Join-Path $d 'oldprofile.keep.ps1')) 'a backup without a timestamp was rotated away'
+        Assert-True (@(Get-ChildItem -LiteralPath $d -Filter '.psp-new-*' -Force).Count -eq 0) 'a staged profile copy was left behind'
+        Assert-True ((Get-FileHash -LiteralPath (Join-Path $d 'Microsoft.PowerShell_profile.ps1') -Algorithm SHA256).Hash -eq (Get-CommittedSha256 'Microsoft.PowerShell_profile.ps1')) 'the installed profile is not the downloaded one'
+    }
+    finally { $global:PspStubSums = $null }
+}
+
+Test-Case 'Update-Profile, setprofile.ps1 and setup.ps1 write through a symlinked profile and keep the link' {
+    Install-DownloadStub
+    $global:PspStubSums = (@('Microsoft.PowerShell_profile.ps1', 'theme.json', 'terminal-config.json') | ForEach-Object { '{0}  {1}' -f (Get-CommittedSha256 $_).ToLowerInvariant(), $_ }) -join "`n"
+    try {
+        $d = $script:Sandbox.Ps7Dir
+        $real = Join-Path $script:Sandbox.Work 'dotfiles-profile.ps1'
+        $link = Join-Path $d 'Microsoft.PowerShell_profile.ps1'
+        foreach ($round in 'setprofile', 'update', 'setup') {
+            Remove-Item -LiteralPath $link -Force -ErrorAction SilentlyContinue
+            [System.IO.File]::WriteAllText($real, "### PowerShell Profile (26zl)`r`n# dotfiles copy", $utf8)
+            try { $null = New-Item -ItemType SymbolicLink -Path $link -Target $real -ErrorAction Stop }
+            catch { throw "this test needs permission to create symlinks (administrator or Developer Mode): $($_.Exception.Message)" }
+            if ($round -eq 'setprofile') { & (Join-Path $repoRoot 'setprofile.ps1') *> $null }
+            elseif ($round -eq 'setup') { $null = & $setupPath -LocalRepo $repoRoot -CiMode -SkipWizard *>&1 | Out-String }
+            else { Update-Profile -Ref v9.9.9 -ErrorAction SilentlyContinue *>&1 | Out-Null }
+            Assert-True ([bool](Get-Item -LiteralPath $link -Force).LinkType) "$round replaced the symlinked profile with a plain file"
+            Assert-True ([System.IO.File]::ReadAllText($real) -match 'PowerShell Profile \(26zl\)' -and [System.IO.File]::ReadAllText($real) -notmatch 'dotfiles copy') "$round did not write the new profile through the link"
+        }
     }
     finally { $global:PspStubSums = $null }
 }
@@ -1804,9 +1828,40 @@ Test-Case 'The history filter drops newer token shapes and keeps ordinary lines'
         ('az storage blob list --connection-string ''' + 'AccountKey=' + ('c' * 12) + '''')
         ('curl ''https://acct.blob.core.windows.net/c/f?sv=2024&' + 'sig=' + ('d' * 24) + '''')
         ('$env:DB_' + 'PASS = ''x''')
+        ('echo ' + 'npm_' + ('e' * 36))
+        ('echo ' + 'hf_' + ('f' * 34))
     )
     foreach ($line in $lines) { Assert-True (-not (Test-ProfileHistorySafeLine -Line $line)) "kept in history: $line" }
     Assert-True (Test-ProfileHistorySafeLine -Line 'Get-ChildItem -Path C:\work') 'an ordinary line was dropped'
+}
+
+Test-Case 'Commands refuse option-like and malformed input instead of passing it on' {
+    $refused = {
+        param([scriptblock]$Call)
+        try { & $Call 6>$null | Out-Null; $false } catch { $true }
+    }
+    Assert-True (& $refused { nscan -Target '-oN' -ErrorAction Stop }) 'nscan accepted a target that starts with a dash'
+    Assert-True (& $refused { ipinfo -IpAddress 'a/b?x=1' -ErrorAction Stop }) 'ipinfo accepted something that is not an IP address'
+    Assert-True (& $refused { watch -Command { 1 } -Interval 0 }) 'watch accepted an interval of 0'
+    Assert-True (& $refused { Stop-StuckProcess -Name '*' -WhatIf -ErrorAction Stop }) 'Stop-StuckProcess accepted a bare wildcard'
+}
+
+Test-Case 'Test-PspLoopbackAddress tells loopback from LAN binds' {
+    foreach ($a in 'localhost', '127.0.0.1', '127.1.2.3', '::1') { Assert-True (Test-PspLoopbackAddress -Address $a) "$a is loopback" }
+    foreach ($a in '0.0.0.0', '192.168.1.5', '::') { Assert-True (-not (Test-PspLoopbackAddress -Address $a)) "$a is not loopback" }
+}
+
+Test-Case 'checksum ignores whitespace around the expected hash and psym finds files under a folder with brackets' {
+    $f = Join-Path $script:Sandbox.Work 'sum.txt'
+    [System.IO.File]::WriteAllText($f, 'abc', $utf8)
+    $h = (Get-FileHash -LiteralPath $f -Algorithm SHA256).Hash
+    $out = checksum -File $f -Expected ("  $h  `r`n") 6>&1 | Out-String
+    Assert-True ($out -notmatch 'MISMATCH') 'a padded hash was reported as a mismatch'
+    $dir = Join-Path $script:Sandbox.Work 'proj[1]'
+    New-Item -ItemType Directory -Path $dir -Force | Out-Null
+    [System.IO.File]::WriteAllText((Join-Path $dir 'm.ps1'), 'function Get-BracketThing { }', $utf8)
+    $found = psym -Pattern 'Get-BracketThing' -Root $dir 6>&1 | Out-String
+    Assert-True ($found -match 'Get-BracketThing') 'psym found nothing under a folder whose name has brackets'
 }
 
 Test-Case 'Uninstall-Profile restores the original once and then leaves a profile that is not this one alone' {

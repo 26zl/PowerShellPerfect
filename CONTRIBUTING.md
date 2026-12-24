@@ -124,7 +124,7 @@ CI runs on push/PR to `main` with three jobs (on a pinned `windows-2025` image):
 - **install-flow**: JSON config validation, schema and pin checks, curated-data validation (schemes + fonts), `setup.ps1` structure (copies match the profile, verification before changes), `tests/unit.ps1` on PS7 and PS5.1
 - **functional**: `tests/ci-functional.ps1`: full install flow, sandbox install/execute/uninstall, coverage audit
 
-`scheduled.yml` runs every Monday: the functional suite against the real web services, and a check that every pinned download still matches its hash. CI also fails on hardcoded user paths and embedded secrets.
+`scheduled.yml` runs every Monday: the functional suite against the real web services, and a check that every pinned download still matches its hash. CI also fails on hardcoded user paths and embedded secrets. `.gitleaks.toml` allows only the public jwt.io sample token that the `jwtd` tests decode, so a local `gitleaks git` scan reports nothing else.
 
 ## Releases
 

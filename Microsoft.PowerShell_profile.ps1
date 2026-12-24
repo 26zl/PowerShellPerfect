@@ -2206,13 +2206,27 @@ function Update-Profile {
                             }
                             catch { Write-Warning "Could not back up $target before update: $_" }
                         }
+                        $staged = $null
                         try {
-                            Copy-Item -LiteralPath $tempProfile -Destination $target -Force -ErrorAction Stop
+                            # Stage next to the target and move it over, so an interrupted copy never leaves a partial profile; a symlinked profile is written through.
+                            $targetItem = Get-Item -LiteralPath $target -Force -ErrorAction SilentlyContinue
+                            if ($targetItem -and $targetItem.LinkType) {
+                                Copy-Item -LiteralPath $tempProfile -Destination $target -Force -ErrorAction Stop
+                            }
+                            else {
+                                $staged = Join-Path $dir ('.psp-new-' + [System.IO.Path]::GetRandomFileName() + '.ps1')
+                                Copy-Item -LiteralPath $tempProfile -Destination $staged -Force -ErrorAction Stop
+                                Move-Item -LiteralPath $staged -Destination $target -Force -ErrorAction Stop
+                                $staged = $null
+                            }
                             $copySuccess++
                         }
                         catch {
                             $copyFailed += $target
                             Write-Warning "Failed to copy profile to ${target}: $_"
+                        }
+                        finally {
+                            if ($staged) { Remove-Item -LiteralPath $staged -Force -ErrorAction SilentlyContinue }
                         }
                     }
                 }
@@ -3698,7 +3712,7 @@ function docs {
     #>
     $docs = [Environment]::GetFolderPath("MyDocuments")
     if ([string]::IsNullOrWhiteSpace($docs)) { $docs = $HOME + "\Documents" }
-    Set-Location -Path $docs
+    Set-Location -LiteralPath $docs
 }
 
 # Change directory to Desktop
@@ -3709,7 +3723,7 @@ function dtop {
     #>
     $dtop = [Environment]::GetFolderPath("Desktop")
     if ([string]::IsNullOrWhiteSpace($dtop)) { $dtop = $HOME + "\Desktop" }
-    Set-Location -Path $dtop
+    Set-Location -LiteralPath $dtop
 }
 
 # Enhanced Listing (eza - modern ls replacement with icons and git status)
@@ -3995,6 +4009,8 @@ function checksum {
         [Parameter(Mandatory)][string]$Expected
     )
     if (-not (Test-Path -LiteralPath $File)) { Write-Error "File not found: $File"; return }
+    # A hash pasted with surrounding spaces or a line break would otherwise pick the wrong algorithm and report a false MISMATCH.
+    $Expected = $Expected.Trim()
     $algo = switch ($Expected.Length) {
         32 { 'MD5' }
         40 { 'SHA1' }
@@ -5616,7 +5632,7 @@ function wifipass {
     try {
         # key=clear writes plaintext keys into the export, so it is requested only with -Reveal and the folder is always deleted.
         $exportArgs = @('wlan', 'export', 'profile', "folder=$exportDir")
-        if ($SSID) { $exportArgs += 'name=' + ($SSID -replace '["\r\n`&|<>^;$(){}]', '') }
+        if ($SSID) { $exportArgs += 'name=' + ($SSID -replace '["\r\n]', '') }
         if ($Reveal) { $exportArgs += 'key=clear' }
         $null = & netsh.exe @exportArgs 2>&1
         $files = @(Get-ChildItem -LiteralPath $exportDir -Filter *.xml -File -ErrorAction SilentlyContinue)
@@ -5786,6 +5802,8 @@ if (Find-ProfileExecutable -Name 'ssh') {
         Append your public key to the remote authorized_keys unless it is already there.
         #>
         param([Parameter(Mandatory)][string]$RemoteHost)
+        # ssh would read a host that starts with '-' as one of its own options.
+        if ($RemoteHost.StartsWith('-')) { Write-Error "Copy-SshKey: '$RemoteHost' is not a host name."; return }
         # Remote script: skips a key that is already present and never glues a key onto an unterminated last line.
         $remoteScript = 'umask 077; mkdir -p ~/.ssh && touch ~/.ssh/authorized_keys && tmp=~/.ssh/.psp-key-$$ && tr -d ''\r'' | sed ''/^$/d'' > $tmp && { [ $(tail -c1 $tmp | wc -l) -gt 0 ] || echo >> $tmp; } && if grep -qxFf $tmp ~/.ssh/authorized_keys; then echo PSP_KEY_ALREADY_PRESENT; else { [ ! -s ~/.ssh/authorized_keys ] || [ $(tail -c1 ~/.ssh/authorized_keys | wc -l) -gt 0 ] || echo >> ~/.ssh/authorized_keys; } && cat $tmp >> ~/.ssh/authorized_keys; fi; rc=$?; rm -f $tmp; chmod 600 ~/.ssh/authorized_keys; chmod 700 ~/.ssh; exit $rc'
         $sshDir = Join-Path $env:USERPROFILE '.ssh'
@@ -6054,6 +6072,8 @@ function Stop-StuckProcess {
         }
         else {
             foreach ($n in $Name) {
+                # Reject bare wildcards that could match every process, as pkill does.
+                if ($n -match '^[\*\?\.\s]+$') { Write-Error "Stop-StuckProcess: refusing to match every process. Pass a specific name."; continue }
                 $found = @(Get-Process -Name ($n -replace '\.exe$', '') -ErrorAction SilentlyContinue)
                 if (-not $found) { Write-Warning "No process matching: $n"; continue }
                 foreach ($p in $found) { [void]$targets.Add($p.Id) }
@@ -6374,7 +6394,7 @@ function Test-PspSensitiveVariable {
     if (-not $Value) { return $false }
     $shapes = @(
         '\bgh[pousr]_[A-Za-z0-9]{20,}', '\bgithub_pat_[A-Za-z0-9_]{20,}', '\b(AKIA|ASIA)[0-9A-Z]{16}\b', '(?i)\bxox[baprs]-[A-Za-z0-9-]{10,}',
-        '\bAIza[0-9A-Za-z_\-]{35}\b', '\bsk-[A-Za-z0-9_-]{20,}', '(?i)\b[sr]k_(?:live|test)_[A-Za-z0-9]{10,}', '-----BEGIN[A-Z ]*PRIVATE KEY-----',
+        '\bAIza[0-9A-Za-z_\-]{35}\b', '\bsk-[A-Za-z0-9_-]{20,}', '\bglpat-[A-Za-z0-9_-]{20,}', '\bnpm_[A-Za-z0-9]{30,}', '\bhf_[A-Za-z0-9]{30,}', '\bpypi-AgEIcHlwaS5vcmc', '(?i)\b[sr]k_(?:live|test)_[A-Za-z0-9]{10,}', '-----BEGIN[A-Z ]*PRIVATE KEY-----',
         '\beyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]*', '(?i)://[^/\s:@]+:[^/\s:@]+@',
         '(?i)\bAccountKey=[A-Za-z0-9+/=]{20,}', '(?i)(^|;)\s*(password|pwd)\s*=\s*[^;]+', '(?i)\bSharedAccessSignature=|[?&]sig=[A-Za-z0-9%+/=]{20,}'
     )
@@ -6523,7 +6543,9 @@ function ipinfo {
     IP geolocation lookup.
     #>
     param([string]$IpAddress)
-    $url = if ($IpAddress) { "https://ipwho.is/$IpAddress" } else { "https://ipwho.is/" }
+    $address = $null
+    if ($IpAddress -and -not [System.Net.IPAddress]::TryParse($IpAddress, [ref]$address)) { Write-Error "Not an IP address: $IpAddress"; return }
+    $url = if ($address) { 'https://ipwho.is/' + $address.ToString() } else { 'https://ipwho.is/' }
     try {
         $info = Invoke-RestMethod -Uri $url -TimeoutSec 10 -UseBasicParsing
         if (-not $info) { Write-Error "IP lookup returned no data."; return }
@@ -6571,7 +6593,7 @@ function watch {
     #>
     param(
         [Parameter(Mandatory)][scriptblock]$Command,
-        [int]$Interval = 2
+        [ValidateRange(1, 86400)][int]$Interval = 2
     )
     $cmdLabel = ($Command.ToString().Trim() -replace '\s+', ' ')
     if ($cmdLabel.Length -gt 40) { $cmdLabel = $cmdLabel.Substring(0, 40) + '...' }
@@ -6606,7 +6628,7 @@ function whois {
     param([Parameter(Mandatory)][string]$Domain)
     $Domain = $Domain -replace '^https?://', '' -replace '/.*$', ''
     try {
-        $rdap = Invoke-RestMethod -Uri "https://rdap.org/domain/$Domain" -TimeoutSec 10 -UseBasicParsing
+        $rdap = Invoke-RestMethod -Uri ('https://rdap.org/domain/' + [System.Uri]::EscapeDataString($Domain)) -TimeoutSec 10 -UseBasicParsing
         Write-PspHost "  Domain:     $($rdap.ldhName)" -ForegroundColor White
         Write-PspHost "  Status:     $(@($rdap.status) -join ', ')" -ForegroundColor White
         if ($rdap.entities) {
@@ -7050,6 +7072,8 @@ function nscan {
         [int[]]$Ports,
         [switch]$Force
     )
+    # nmap would read a target that starts with '-' as one of its own options.
+    if ($Target.StartsWith('-')) { Write-Error "nscan: '$Target' is not a host name or address."; return }
     # -Ports alone selects the Ports profile; every other profile chooses its own ports and would drop the list.
     if ($Ports -and -not $PSBoundParameters.ContainsKey('Mode')) { $Mode = 'Ports' }
     if ($Mode -eq 'Ports' -and -not $Ports) { Write-Error 'nscan -Mode Ports needs -Ports, for example -Ports 22,443.'; return }
@@ -7331,6 +7355,14 @@ function entropy {
 
 # Developer
 
+# Return $true when an address is loopback (localhost, 127.x or ::1), so serving on it stays on this computer.
+function Test-PspLoopbackAddress {
+    param([Parameter(Mandatory)][string]$Address)
+    if ($Address -eq 'localhost') { return $true }
+    $ip = $null
+    [System.Net.IPAddress]::TryParse($Address, [ref]$ip) -and [System.Net.IPAddress]::IsLoopback($ip)
+}
+
 # Serve a directory through Python or npx on loopback by default; -Bind 0.0.0.0 shares it on the LAN.
 function serve {
     <#
@@ -7347,6 +7379,9 @@ function serve {
     )
     $resolved = Resolve-Path -LiteralPath $Path -ErrorAction SilentlyContinue
     if (-not $resolved) { Write-Error "Path not found: $Path"; return }
+    if (-not (Test-PspLoopbackAddress -Address $Bind)) {
+        Write-Warning "Listening on ${Bind}: other machines that can reach this computer can read everything in $($resolved.ProviderPath)."
+    }
     $oldTitle = Push-TabTitle "serve :$Port"
     try {
         # Neither server imports or runs code from the served folder: python -I keeps it off sys.path, and npx starts in TEMP
@@ -7390,8 +7425,9 @@ function gitignore {
     #>
     param([Parameter(Mandatory, ValueFromRemainingArguments)][string[]]$Language)
     $joined = ($Language -join ',').ToLower()
+    $escaped = (($Language | ForEach-Object { [System.Uri]::EscapeDataString($_.ToLower()) }) -join ',')
     try {
-        $content = Invoke-RestMethod -Uri "https://www.toptal.com/developers/gitignore/api/$joined" -TimeoutSec 15 -UseBasicParsing
+        $content = Invoke-RestMethod -Uri "https://www.toptal.com/developers/gitignore/api/$escaped" -TimeoutSec 15 -UseBasicParsing
         if (-not $content) { Write-Error 'Empty response from gitignore service.'; return }
         $target = Join-Path (Get-Location).ProviderPath '.gitignore'
         if (Test-Path -LiteralPath $target) {
@@ -7493,7 +7529,7 @@ function tldr {
     $cmd = ($args[0]).ToString().ToLower()
     foreach ($platform in @('common', 'windows', 'linux', 'osx')) {
         try {
-            $url = "https://raw.githubusercontent.com/tldr-pages/tldr/main/pages/$platform/$cmd.md"
+            $url = 'https://raw.githubusercontent.com/tldr-pages/tldr/main/pages/' + $platform + '/' + [System.Uri]::EscapeDataString($cmd) + '.md'
             $page = Invoke-RestMethod -Uri $url -TimeoutSec 10 -ErrorAction Stop -UseBasicParsing
             Write-PspHost $page -ForegroundColor White
             # tldr-pages are CC BY 4.0, which asks for the source.
@@ -7630,7 +7666,7 @@ function psym {
     $resolved = Resolve-Path -LiteralPath $Root -ErrorAction SilentlyContinue
     if (-not $resolved) { Write-Error "Root not found: $Root"; return }
     $results = [System.Collections.Generic.List[object]]::new()
-    Get-ChildItem -Path $resolved -Filter *.ps1 -Recurse -ErrorAction SilentlyContinue | ForEach-Object {
+    Get-ChildItem -LiteralPath $resolved.ProviderPath -Filter *.ps1 -Recurse -ErrorAction SilentlyContinue | ForEach-Object {
         $tokens = $null; $parseErrors = $null
         $ast = $null
         try { $ast = [System.Management.Automation.Language.Parser]::ParseFile($_.FullName, [ref]$tokens, [ref]$parseErrors) }
@@ -7778,8 +7814,8 @@ function Test-Profile {
     Write-PspHost ("  profile_user.ps1:  {0}" -f $(if (Test-Path $userOverride) { 'present' } else { 'absent' }))
     $cache = Get-PspCacheDir
     Write-PspHost ("  Cache Dir:         {0}" -f $cache)
-    if (Test-Path $cache) {
-        $cacheFiles = Get-ChildItem $cache -File -ErrorAction SilentlyContinue
+    if (Test-Path -LiteralPath $cache) {
+        $cacheFiles = Get-ChildItem -LiteralPath $cache -File -ErrorAction SilentlyContinue
         Write-PspHost ("  Cache Files:       {0}" -f $cacheFiles.Count)
         foreach ($cf in $cacheFiles) {
             $sz = if ($cf.Length -gt 1024) { '{0} KB' -f [math]::Round($cf.Length / 1KB, 1) } else { '{0} B' -f $cf.Length }
@@ -7893,7 +7929,7 @@ function psgrep {
         'Function' { { param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -match $Pattern } }
         'Any' { { param($n) $n.Extent.Text -match $Pattern } }
     }
-    Get-ChildItem -Path $resolved -Filter *.ps1 -Recurse -ErrorAction SilentlyContinue | ForEach-Object {
+    Get-ChildItem -LiteralPath $resolved.ProviderPath -Filter *.ps1 -Recurse -ErrorAction SilentlyContinue | ForEach-Object {
         $file = $_.FullName
         $tokens = $null; $parseErrors = $null
         $ast = $null
@@ -7936,6 +7972,11 @@ function Test-ProfileHistorySafeLine {
         '\bAIza[0-9A-Za-z_\-]{35}\b'                      # Google API key
         '\bsk-[A-Za-z0-9_-]{20,}'                         # OpenAI/Anthropic-style secret key (sk-proj-, sk-ant-, ...)
         '\bglpat-[A-Za-z0-9_-]{20,}'                      # GitLab personal access token
+        '\bnpm_[A-Za-z0-9]{30,}'                          # npm access token
+        '\bhf_[A-Za-z0-9]{30,}'                           # Hugging Face token
+        '\bpypi-AgEIcHlwaS5vcmc'                          # PyPI API token
+        '\bdop_v1_[a-f0-9]{40,}'                          # DigitalOcean personal access token
+        '\bshp(?:at|ca|pa|ss)_[a-f0-9]{32}'               # Shopify access token
         '(?i)\bAccountKey=|\bSharedAccessSignature=|[?&]sig=[A-Za-z0-9%+/=]{20,}'  # Azure storage key and SAS
         '(?i)_(pass|pwd)\b'                               # *_PASS / *_PWD variables and arguments
         '(?i)\b[sr]k_(?:live|test)_[A-Za-z0-9]{10,}'      # Stripe secret/restricted key (underscore style)

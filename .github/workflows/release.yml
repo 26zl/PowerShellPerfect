@@ -49,14 +49,14 @@ jobs:
           # Release files are the committed blobs (LF line endings), byte-identical to what raw.githubusercontent.com serves
           # for this tag; a checkout would convert .ps1 files to CRLF and change their hashes.
           mkdir -p dist
-          files="setup.ps1 setprofile.ps1 Microsoft.PowerShell_profile.ps1 theme.json terminal-config.json"
-          for f in $files; do git cat-file blob "${GITHUB_SHA}:${f}" > "dist/${f}"; done
+          files=(setup.ps1 setprofile.ps1 Microsoft.PowerShell_profile.ps1 theme.json terminal-config.json)
+          for f in "${files[@]}"; do git cat-file blob "${GITHUB_SHA}:${f}" > "dist/${f}"; done
           version=$(grep -oP "^\s*Version\s*=\s*'\K[0-9]+\.[0-9]+\.[0-9]+" dist/Microsoft.PowerShell_profile.ps1 | head -n 1)
           if [ "v${version}" != "${TAG}" ]; then
             echo "::error::Tag ${TAG} does not match Version '${version}' in Microsoft.PowerShell_profile.ps1"
             exit 1
           fi
-          (cd dist && sha256sum $files > SHA256SUMS.txt)
+          (cd dist && sha256sum "${files[@]}" > SHA256SUMS.txt)
           hash() { sha256sum "dist/$1" | cut -d' ' -f1 | tr 'a-f' 'A-F'; }
           bundle=$(printf 'profile:%s:theme:%s:terminal:%s' "$(hash Microsoft.PowerShell_profile.ps1)" "$(hash theme.json)" "$(hash terminal-config.json)" | sha256sum | cut -d' ' -f1 | tr 'a-f' 'A-F')
           # Release notes: how to verify and install, followed by the notes GitHub generates from the merged pull requests.

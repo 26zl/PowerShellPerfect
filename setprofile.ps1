@@ -74,7 +74,19 @@ foreach ($dir in $profileDirs) {
                 Sort-Object Name -Descending | Select-Object -Skip 5 |
                 ForEach-Object { Remove-Item -LiteralPath $_.FullName -Force -ErrorAction SilentlyContinue }
         }
-        Copy-Item -LiteralPath $source -Destination $targetProfile -Force
+        # Stage next to the target and move it over, so a failed copy never leaves a partial profile; a symlinked profile is written through so the link survives.
+        $staged = Join-Path $dir ('.psp-new-' + [System.IO.Path]::GetRandomFileName() + '.ps1')
+        try {
+            $targetItem = Get-Item -LiteralPath $targetProfile -Force -ErrorAction SilentlyContinue
+            if ($targetItem -and $targetItem.LinkType) { Copy-Item -LiteralPath $source -Destination $targetProfile -Force }
+            else {
+                Copy-Item -LiteralPath $source -Destination $staged -Force
+                Move-Item -LiteralPath $staged -Destination $targetProfile -Force
+            }
+        }
+        finally {
+            if (Test-Path -LiteralPath $staged) { Remove-Item -LiteralPath $staged -Force -ErrorAction SilentlyContinue }
+        }
         Write-Host "Profile copied to $dir" -ForegroundColor Green
     }
     catch {
